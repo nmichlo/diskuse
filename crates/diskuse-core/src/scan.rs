@@ -677,6 +677,10 @@ impl Tree {
         let mut new = Vec::new();
         // parents first, so a dir gone with its parent is not listed
         for &d in &dirty {
+            // only when this live view ends, and its tree with it
+            if opts.stop.now() {
+                break;
+            }
             if !self.gone(d) {
                 let kids = self.relist(&root, d, index.children(d), opts);
                 if !kids.is_empty() {
@@ -1177,6 +1181,36 @@ mod tests {
             assert_eq!(applied.map(|_| ()).map_err(|e| format!("{e:?}")), Ok(()));
         }
         assert_eq!(folders(&tree), folders(&scan(root, &opts).unwrap()));
+    }
+
+    /// An update of 100 folders, told to stop once it listed 10, lists no
+    /// more.
+    #[test]
+    fn a_large_update_stops_when_told_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names: Vec<String> = (0..100).map(|k| k.to_string()).collect();
+        for name in &names {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let asked = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&asked);
+        let opts = ScanOptions {
+            stop: Stop::new(move || n.fetch_add(1, Relaxed) >= 10),
+            ..ScanOptions::default()
+        };
+        let mut tree = scan(root, &ScanOptions::default()).unwrap();
+        for name in &names {
+            fs::write(root.join(name).join("f"), vec![7; 4096]).unwrap();
+        }
+        let changes = Changes {
+            changed: names.iter().map(|n| n.as_bytes().into()).collect(),
+            ..Changes::default()
+        };
+        let applied = tree.apply(&changes, &opts, &Pool::new(&opts).unwrap());
+        // the root, which holds them all, and 9 of them
+        let changed = applied.unwrap().deltas.map(|d| d.len());
+        assert_eq!((asked.load(Relaxed), changed), (11, Some(9)));
     }
 
     /// A panic in one scan thread ends the scan: no other waits for ever.
