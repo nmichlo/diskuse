@@ -262,6 +262,25 @@ fn shows_older_levels_on_a_wide_screen() {
     assert_screen!("first_view_200_wide", render_in(200, |f| b.draw(f, now())));
 }
 
+/// The wheel over an older level's column does nothing, also right after
+/// `c`, before the next draw.
+#[test]
+fn wheels_over_an_older_level_after_c() {
+    let f = fixture();
+    let mut b = scanned(f.dir.path(), Desktop::None);
+    press(&mut b, &[KeyCode::Down]);
+    press(&mut b, &[KeyCode::Right; 3]);
+    let wide = |b: &mut Browser| render_in(170, |f| b.draw(f, now()));
+    press(&mut b, &[KeyCode::Char('c')]);
+    let after_c = wide(&mut b);
+    press(&mut b, &[KeyCode::Char('c')]);
+    wide(&mut b);
+
+    press(&mut b, &[KeyCode::Char('c')]);
+    b.mouse(mouse(MouseEventKind::ScrollDown, 5, 1), now());
+    assert_eq!(wide(&mut b), after_c);
+}
+
 #[test]
 fn enters_two_levels() {
     let f = fixture();

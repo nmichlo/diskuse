@@ -495,6 +495,7 @@ impl Browser {
             .as_deref()
             .and_then(|s| self.current.iter().position(|r| name(r) == s))
             .unwrap_or(0);
+        self.ensure_above();
         let mut shown = self.dirs[self.dirs.len().saturating_sub(2)..].to_vec();
         if let Some(&Row {
             item: Item::Dir(k), ..
@@ -527,6 +528,11 @@ impl Browser {
             return;
         }
         self.offset = scroll(self.offset, self.cursor, body.height.into());
+        self.ensure_above();
+    }
+
+    /// Lists the dirs of the older columns, which come and go with the width.
+    fn ensure_above(&mut self) {
         for (col, _) in self.columns() {
             if let Col::Above(level) = col {
                 self.ensure(self.dirs[self.dirs.len() - 1 - level]);
