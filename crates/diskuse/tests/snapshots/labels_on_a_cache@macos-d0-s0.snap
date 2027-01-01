@@ -19,7 +19,7 @@ source: tests/browse.rs
 
 
 
-node_modules/ | 12.0 KiB  own 12.0 KiB | cache: npm: npm install rebuilds it
+node_modules/ | 12.0 KiB  own 12.0 KiB
 hjkl move  i info  u units  space pick  p picks  r reveal  s/S rescan  / filter  t top  o open  ? help  q quit
 --- styles ---
  0   9..17  BOLD
@@ -51,12 +51,10 @@ hjkl move  i info  u units  space pick  p picks  r reveal  s/S rescan  / filter 
  8   0..11  DarkGray
  8  12..17  DarkGray
  8  18..23  BOLD
-18   0..13  Green BOLD
+18   0..13  BOLD
 18  13..16  DarkGray
 18  16..24  Green
 18  24..30  DarkGray
-18  38..41  DarkGray
-18  41..76  Green
 19   0..4   Cyan BOLD
 19  11..12  Cyan BOLD
 19  19..20  Cyan BOLD

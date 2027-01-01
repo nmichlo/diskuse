@@ -73,16 +73,16 @@ use Needs::{Inside, Nothing, Parent, Sibling};
 /// that a tool makes again on demand. Names other tools use for other
 /// things (`target`, `build`, `Pods`) need the tool's project file beside
 /// them. The README lists the same table.
-const CACHES: [(&str, Needs, &str, &str); 34] = [
+const CACHES: [(&str, Needs, &str, &str); 32] = [
     (
         "node_modules",
-        Nothing,
+        Sibling(&["package.json"]),
         "cache: npm",
         "npm install rebuilds it",
     ),
     (
         "bower_components",
-        Nothing,
+        Sibling(&["bower.json"]),
         "cache: bower",
         "bower install rebuilds it",
     ),
@@ -148,7 +148,12 @@ const CACHES: [(&str, Needs, &str, &str); 34] = [
     ),
     (
         ".gradle",
-        Nothing,
+        Sibling(&[
+            "build.gradle",
+            "build.gradle.kts",
+            "settings.gradle",
+            "settings.gradle.kts",
+        ]),
         "cache: gradle",
         "Gradle caches: rebuilt on the next build",
     ),
@@ -195,12 +200,6 @@ const CACHES: [(&str, Needs, &str, &str); 34] = [
         "nox environments: rebuilt on the next run",
     ),
     (
-        ".ipynb_checkpoints",
-        Nothing,
-        "cache: jupyter",
-        "Jupyter autosaves of notebooks you have saved since",
-    ),
-    (
         ".venv",
         Inside("pyvenv.cfg"),
         "cache: venv",
@@ -214,7 +213,7 @@ const CACHES: [(&str, Needs, &str, &str); 34] = [
     ),
     (
         "DerivedData",
-        Nothing,
+        Parent("Xcode"),
         "cache: xcode",
         "Xcode build output: rebuilt on the next build",
     ),
@@ -262,21 +261,15 @@ const CACHES: [(&str, Needs, &str, &str); 34] = [
     ),
     (
         ".terraform",
-        Nothing,
+        Sibling(&[".terraform.lock.hcl"]),
         "cache: terraform",
-        "Terraform providers and modules: terraform init restores them",
+        "Terraform providers and modules: terraform init restores them, and selects the default workspace",
     ),
     (
         ".zig-cache",
         Nothing,
         "cache: zig",
         "Zig build cache: rebuilt on the next build",
-    ),
-    (
-        ".cache",
-        Nothing,
-        "cache",
-        "caches of command-line tools: rebuilt on demand",
     ),
 ];
 
@@ -302,7 +295,7 @@ const SYSTEM: Label = Label {
 
 /// `(path, label, why)`: a path below the home dir if it starts with `~/`,
 /// else absolute. The README lists the same table.
-const KNOWN: [(&str, &str, &str); 18] = [
+const KNOWN: [(&str, &str, &str); 20] = [
     ("~/.Trash", "trash", "the Trash: empty it in Finder"),
     (
         "~/Downloads",
@@ -363,6 +356,16 @@ const KNOWN: [(&str, &str, &str); 18] = [
         "~/.cargo/registry",
         "cargo registry",
         "downloaded crates: cargo downloads them again when needed",
+    ),
+    (
+        "~/.gradle/caches",
+        "gradle caches",
+        "downloaded libraries: Gradle downloads them again when needed",
+    ),
+    (
+        "~/.cache",
+        "tool caches",
+        "caches of command-line tools, and some logins and models: look inside first",
     ),
     (
         "~/.npm",
@@ -497,4 +500,160 @@ fn label(
             why,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `(path, files beside it, files inside it, its label)`, with the home
+    /// dir at `/u`.
+    type Row = (&'static str, Names, Names, Option<&'static str>);
+    type Names = &'static [&'static str];
+
+    /// Every rule: a dir it matches, and one it must not, as what it holds
+    /// may be the only copy.
+    #[rustfmt::skip]
+    const TABLE: &[Row] = &[
+        ("/u/p/node_modules", &["package.json"], &[], Some("cache: npm")),
+        ("/u/lib/node_modules", &["npm"], &[], None),
+        ("/u/p/bower_components", &["bower.json"], &[], Some("cache: bower")),
+        ("/u/p/bower_components", &["package.json"], &[], None),
+        ("/u/p/.next", &[], &[], Some("cache: next.js")),
+        ("/u/p/next", &[], &[], None),
+        ("/u/p/.nuxt", &[], &[], Some("cache: nuxt")),
+        ("/u/p/nuxt", &[], &[], None),
+        ("/u/p/.svelte-kit", &[], &[], Some("cache: sveltekit")),
+        ("/u/p/svelte-kit", &[], &[], None),
+        ("/u/p/.turbo", &[], &[], Some("cache: turborepo")),
+        ("/u/p/turbo", &[], &[], None),
+        ("/u/p/.parcel-cache", &[], &[], Some("cache: parcel")),
+        ("/u/p/.parcel", &[], &[], None),
+        ("/u/p/.angular", &[], &[], Some("cache: angular")),
+        ("/u/p/angular", &[], &[], None),
+        ("/u/p/.docusaurus", &[], &[], Some("cache: docusaurus")),
+        ("/u/p/docusaurus", &[], &[], None),
+        ("/u/p/.expo", &[], &[], Some("cache: expo")),
+        ("/u/p/expo", &[], &[], None),
+        ("/u/p/target", &["Cargo.toml"], &[], Some("cache: cargo")),
+        ("/u/p/target", &["pom.xml"], &[], Some("cache: maven")),
+        ("/u/p/target", &["notes"], &[], None),
+        ("/u/p/.gradle", &["build.gradle"], &[], Some("cache: gradle")),
+        ("/u/p/.gradle", &["build.gradle.kts"], &[], Some("cache: gradle")),
+        ("/u/p/.gradle", &["settings.gradle"], &[], Some("cache: gradle")),
+        ("/u/p/.gradle", &["settings.gradle.kts"], &[], Some("cache: gradle")),
+        // signing keys and repository passwords
+        ("/u/.gradle", &[".zshrc"], &["gradle.properties"], None),
+        ("/u/p/build", &["build.gradle"], &[], Some("cache: gradle")),
+        ("/u/p/build", &["build.gradle.kts"], &[], Some("cache: gradle")),
+        ("/u/p/build", &["Makefile"], &[], None),
+        ("/u/p/__pycache__", &[], &[], Some("cache: python")),
+        ("/u/p/pycache", &[], &[], None),
+        ("/u/p/.pytest_cache", &[], &[], Some("cache: pytest")),
+        ("/u/p/pytest_cache", &[], &[], None),
+        ("/u/p/.mypy_cache", &[], &[], Some("cache: mypy")),
+        ("/u/p/mypy_cache", &[], &[], None),
+        ("/u/p/.ruff_cache", &[], &[], Some("cache: ruff")),
+        ("/u/p/ruff_cache", &[], &[], None),
+        ("/u/p/.tox", &[], &[], Some("cache: tox")),
+        ("/u/p/tox", &[], &[], None),
+        ("/u/p/.nox", &[], &[], Some("cache: nox")),
+        ("/u/p/nox", &[], &[], None),
+        // maybe the only copy of a notebook
+        ("/u/p/.ipynb_checkpoints", &[], &["a-checkpoint.ipynb"], None),
+        ("/u/p/.venv", &[], &["pyvenv.cfg"], Some("cache: venv")),
+        ("/u/p/.venv", &["pyvenv.cfg"], &["notes"], None),
+        ("/u/p/venv", &[], &["pyvenv.cfg"], Some("cache: venv")),
+        ("/u/p/venv", &["pyvenv.cfg"], &["notes"], None),
+        ("/u/Library/Developer/Xcode/DerivedData", &[], &[], Some("cache: xcode")),
+        ("/u/photos/DerivedData", &[], &[], None),
+        ("/u/p/Pods", &["Podfile"], &[], Some("cache: cocoapods")),
+        ("/u/p/Pods", &[], &[], None),
+        ("/u/p/.build", &["Package.swift"], &[], Some("cache: swiftpm")),
+        ("/u/p/.build", &[], &[], None),
+        ("/u/p/.dart_tool", &[], &[], Some("cache: dart")),
+        ("/u/p/dart_tool", &[], &[], None),
+        ("/u/p/_build", &["mix.exs"], &[], Some("cache: elixir")),
+        ("/u/p/_build", &[], &[], None),
+        ("/u/p/deps", &["mix.exs"], &[], Some("cache: elixir")),
+        ("/u/p/deps", &[], &[], None),
+        ("/u/p/.stack-work", &[], &[], Some("cache: stack")),
+        ("/u/p/stack-work", &[], &[], None),
+        ("/u/p/dist-newstyle", &[], &[], Some("cache: cabal")),
+        ("/u/p/dist", &[], &[], None),
+        ("/u/p/.terraform", &[".terraform.lock.hcl"], &[], Some("cache: terraform")),
+        ("/u/p/.terraform", &["main.tf"], &["terraform.tfstate"], None),
+        ("/u/p/.zig-cache", &[], &[], Some("cache: zig")),
+        ("/u/p/zig-cache", &[], &[], None),
+        ("/u/Library/Caches", &[], &[], Some("cache")),
+        ("/u/p/Caches", &[], &[], None),
+        // the tag makes any dir a cache, whatever its name
+        ("/u/p/notes", &[], &["CACHEDIR.TAG"], Some("cache")),
+        ("/u/.cache", &[], &["CACHEDIR.TAG"], Some("cache")),
+        ("/u/p/notes", &["CACHEDIR.TAG"], &[], None),
+        ("/u/.cache", &[], &[], Some("tool caches")),
+        ("/u/p/.cache", &[], &[], None),
+        ("/u/.gradle/caches", &[], &[], Some("gradle caches")),
+        ("/u/p/.gradle/caches", &[], &[], None),
+        ("/u/.Trash", &[], &[], Some("trash")),
+        ("/u/p/.Trash", &[], &[], None),
+        ("/u/Downloads", &[], &[], Some("downloads")),
+        ("/u/p/Downloads", &[], &[], None),
+        ("/u/Library/Developer/Xcode/Archives", &[], &[], Some("xcode archives")),
+        ("/u/p/Archives", &[], &[], None),
+        ("/u/Library/Developer/Xcode/iOS DeviceSupport", &[], &[], Some("xcode device support")),
+        ("/u/Library/Developer/Xcode/UserData", &[], &[], None),
+        ("/u/Library/Developer/CoreSimulator", &[], &[], Some("simulators")),
+        ("/u/Library/Developer", &[], &[], None),
+        ("/u/Library/Application Support/MobileSync/Backup", &[], &[], Some("device backups")),
+        ("/u/p/Backup", &[], &[], None),
+        ("/u/Library/Containers/com.docker.docker", &[], &[], Some("docker")),
+        ("/u/Library/Containers", &[], &[], None),
+        ("/u/Library/Mail", &[], &[], Some("mail")),
+        ("/u/p/Mail", &[], &[], None),
+        ("/u/Library/Messages", &[], &[], Some("messages")),
+        ("/u/p/Messages", &[], &[], None),
+        ("/u/Pictures/Photos Library.photoslibrary", &[], &[], Some("photos")),
+        ("/u/Pictures", &[], &[], None),
+        ("/u/Library/Android/sdk", &[], &[], Some("android sdk")),
+        ("/u/p/sdk", &[], &[], None),
+        ("/u/.rustup/toolchains", &[], &[], Some("rust toolchains")),
+        ("/u/p/toolchains", &[], &[], None),
+        ("/u/.cargo/registry", &[], &[], Some("cargo registry")),
+        ("/u/.cargo", &[], &["credentials.toml"], None),
+        ("/u/.npm", &[], &[], Some("npm cache")),
+        ("/u/p/.npm", &[], &[], None),
+        ("/u/go/pkg/mod", &[], &[], Some("go modules")),
+        ("/u/go", &[], &[], None),
+        ("/u/.ollama/models", &[], &[], Some("ollama models")),
+        ("/u/.ollama", &[], &["id_ed25519"], None),
+        ("/private/var/vm", &[], &[], Some("swap")),
+        ("/u/private/var/vm", &[], &[], None),
+        ("/private/var/folders", &[], &[], Some("temporary")),
+        ("/private/var/db", &[], &[], None),
+    ];
+
+    #[test]
+    fn each_rule_matches_what_it_is_for_and_nothing_precious() {
+        for &(at, beside, inside, expected) in TABLE {
+            let path = Path::new(at);
+            let name = |p: &'static Path| p.file_name().unwrap_or_default().as_bytes();
+            let dir = Dir {
+                name: name(path),
+                parent: path.parent().map_or(b"", name),
+                path: Some(at.as_bytes()),
+                home: Some(b"/u"),
+            };
+            let tagged = || inside.contains(&"CACHEDIR.TAG");
+            let found = label(
+                &dir,
+                |f| beside.contains(&f),
+                |f| inside.contains(&f),
+                || false,
+                tagged,
+            );
+            let found = found.map(|l| l.text);
+            assert_eq!(found, expected, "{at} beside {beside:?}, with {inside:?}");
+        }
+    }
 }

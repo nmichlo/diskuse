@@ -31,7 +31,7 @@ hjkl move  i info  u units  space pick  p picks  r reveal  s/S rescan  / filter 
  2   0..10  Green
  2  10..11  DarkGray
  2  12..17  Green
- 2  18..31  Green BOLD
+ 2  18..31  BOLD
  2  61..71  Green
  2  71..72  DarkGray
  3   0..10  Green
