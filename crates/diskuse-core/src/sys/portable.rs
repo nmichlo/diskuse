@@ -1,8 +1,8 @@
 //! `readdir` plus one `lstat` per entry. Works on every unix.
 
-use super::{Entry, kind, retry};
+use super::{Entry, Kind, dir_stat, kind, retry};
 use rustix::fd::BorrowedFd;
-use rustix::fs::{AtFlags, Dir, statat};
+use rustix::fs::{AtFlags, Dir, FileType, statat};
 use rustix::io::{Errno, Result};
 
 /// Every filesystem is listed the same way.
@@ -33,7 +33,22 @@ pub fn read_dir(fd: BorrowedFd<'_>, mut f: impl FnMut(Entry<'_>)) -> Result<()> 
             Ok(st) => st,
             // deleted between readdir and lstat
             Err(Errno::NOENT) => continue,
-            Err(e) => return Err(e),
+            // it cannot be read, as a crashed FUSE mount: the rest can. A dir is
+            // yielded, so the scan tries to open it and records why it cannot
+            Err(_) if ent.file_type() == FileType::Directory => {
+                f(Entry {
+                    name,
+                    kind: Kind::Dir,
+                    ino: 0,
+                    dev: dir_stat(fd)?.dev,
+                    nlink: 1,
+                    bytes: 0,
+                    mount: false,
+                    private: 0,
+                });
+                continue;
+            }
+            Err(_) => continue,
         };
         f(Entry {
             name,
