@@ -16,6 +16,11 @@ use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Span};
 use std::os::unix::fs::MetadataExt;
 
+/// The time the tests' clock gives.
+fn now() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)
+}
+
 fn env() -> Env {
     Env {
         desktop: Desktop::None,
@@ -57,15 +62,15 @@ fn dir_row(size: u64, of: Option<u64>, name: &str) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw(b: &mut Browser) -> Buffer {
+fn draw(b: &mut Browser, now: SystemTime) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-    terminal.draw(|f| b.draw(f, SystemTime::now())).unwrap();
+    terminal.draw(|f| b.draw(f, now)).unwrap();
     terminal.backend().buffer().clone()
 }
 
 /// The top line of a 100-column screen, without the spaces after it.
-fn title_of(b: &mut Browser) -> String {
-    let drawn = draw(b);
+fn title_of(b: &mut Browser, now: SystemTime) -> String {
+    let drawn = draw(b, now);
     let line: String = (0..100).map(|x| drawn[(x, 0)].symbol()).collect();
     line.trim_end().into()
 }
@@ -90,7 +95,7 @@ fn a_running_scan_shows_what_it_has_so_far() {
     let (x, a) = (8192 + d, 12288 + 2 * d);
     let tree = diskuse_core::scan(root, &ScanOptions::default()).unwrap();
     let mut b = Browser::new(root, "/scan", env(), None, None, false);
-    assert_eq!(draw(&mut b), screen("/scan"));
+    assert_eq!(draw(&mut b, now()), screen("/scan"));
 
     b.show(tree, Status::Scanning);
     // at the root, the current column is at x 0, the preview at 60
@@ -132,7 +137,7 @@ fn a_running_scan_shows_what_it_has_so_far() {
         Span::raw(Units::Binary.format(4096 + d)),
     ]);
     expected.set_line(0, 18, &status, 100);
-    assert_eq!(draw(&mut b), expected);
+    assert_eq!(draw(&mut b, now()), expected);
 }
 
 /// A volume reports fewer bytes in use than a scan finds, as it counts
@@ -149,19 +154,19 @@ fn a_scan_past_the_used_bytes_drops_them_as_its_target() {
     let mut b = Browser::new(root, "/vol", env(), None, Some(total * 4), false);
     b.show(tree.clone(), Status::Scanning);
     let title = format!("/vol  scanning {} of ~{} (25%)", fmt(total), fmt(total * 4));
-    assert_eq!(title_of(&mut b), title);
+    assert_eq!(title_of(&mut b, now()), title);
 
     let mut b = Browser::new(root, "/vol", env(), None, Some(total / 2), false);
     b.show(tree.clone(), Status::Scanning);
     let title = format!("/vol  scanning {} | 1 folders", fmt(total));
-    assert_eq!(title_of(&mut b), title);
+    assert_eq!(title_of(&mut b, now()), title);
     b.show(tree, Status::Done);
     let title = format!(
         "/vol  {} | disk reports {} in use",
         fmt(total),
         fmt(total / 2)
     );
-    assert_eq!(title_of(&mut b), title);
+    assert_eq!(title_of(&mut b, now()), title);
 }
 
 /// The OS says it missed changes: nothing is scanned again, the title
@@ -177,7 +182,7 @@ fn missed_changes_mark_the_tree_stale_until_a_full_rescan() {
         ..env()
     };
     let mut b = Browser::new(root, "/s", env, None, None, false);
-    let now = SystemTime::now();
+    let now = now();
     let finish = |b: &mut Browser| {
         while b.poll(now) {
             std::thread::sleep(Duration::from_millis(1));
@@ -192,7 +197,10 @@ fn missed_changes_mark_the_tree_stale_until_a_full_rescan() {
         true => "",
         false => " | scanned 0 s ago",
     };
-    assert_eq!(title_of(&mut b), format!("/s  {}{scanned}", fmt(total)));
+    assert_eq!(
+        title_of(&mut b, now),
+        format!("/s  {}{scanned}", fmt(total))
+    );
 
     // made while the OS was not telling
     std::fs::write(root.join("g"), vec![0; 8192]).unwrap();
@@ -210,7 +218,7 @@ fn missed_changes_mark_the_tree_stale_until_a_full_rescan() {
         fmt(total + 8192)
     );
     assert_eq!(
-        title_of(&mut b),
+        title_of(&mut b, now),
         grown.replacen(" | ", &format!(" | {stale} | "), 1)
     );
 
@@ -219,5 +227,5 @@ fn missed_changes_mark_the_tree_stale_until_a_full_rescan() {
             .is_continue()
     );
     finish(&mut b);
-    assert_eq!(title_of(&mut b), grown);
+    assert_eq!(title_of(&mut b, now), grown);
 }
