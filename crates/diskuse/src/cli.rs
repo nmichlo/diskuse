@@ -166,7 +166,9 @@ pub fn cli(args: impl IntoIterator<Item = OsString>) -> u8 {
 
 fn browse(path: Option<&Path>, reclaimable: bool, units: Units) -> u8 {
     match (crate::app::browse(path, reclaimable, units), path) {
-        (Ok(()), _) => 0,
+        (Ok(None), _) => 0,
+        // like a shell reports a process the signal ended
+        (Ok(Some(sig)), _) => 128 + sig as u8,
         (Err(e), Some(path)) => {
             eprintln!("diskuse: {}: {e}", path.display());
             1

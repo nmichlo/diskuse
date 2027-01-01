@@ -17,6 +17,7 @@ use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use std::ffi::OsString;
 use std::io;
 use std::ops::ControlFlow;
@@ -77,8 +78,8 @@ pub type Preflight = Box<dyn FnOnce() -> FullDiskAccess>;
 
 /// Browses `path` full screen until the user quits, or without a path,
 /// starts on the volume list. `reclaimable` adds reclaimable sizes; sizes
-/// start in `units`.
-pub fn browse(path: Option<&Path>, reclaimable: bool, units: Units) -> io::Result<()> {
+/// start in `units`. Returns the signal that ended it, if one did.
+pub fn browse(path: Option<&Path>, reclaimable: bool, units: Units) -> io::Result<Option<i32>> {
     let mounts = match path {
         Some(path) => {
             // fail before taking over the terminal
@@ -136,16 +137,29 @@ enum Msg {
     Input(Event),
     /// A scan has something new ([`Env::wake`]).
     Scan,
+    /// This signal came.
+    Quit(i32),
 }
 
 /// Draws, then waits for a key, the mouse or a scan, whichever comes
-/// first, or for the next second, as the screen shows ages.
+/// first, or for the next second, as the screen shows ages. Returns the
+/// signal that ended it, or `None` if the user quit.
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     tx: mpsc::Sender<Msg>,
     msgs: mpsc::Receiver<Msg>,
-) -> io::Result<()> {
+) -> io::Result<Option<i32>> {
+    // a signal quits like `q`, so the terminal is given back
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT, SIGQUIT])?;
+    let quit = tx.clone();
+    thread::spawn(move || {
+        for sig in signals.forever() {
+            if quit.send(Msg::Quit(sig)).is_err() {
+                break;
+            }
+        }
+    });
     thread::spawn(move || {
         while let Ok(e) = event::read() {
             if tx.send(Msg::Input(e)).is_err() {
@@ -163,8 +177,9 @@ fn run(
                     if key.kind == KeyEventKind::Press
                         && app.key(key, &mut reveal::spawn).is_break() =>
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
+                Msg::Quit(sig) => return Ok(Some(sig)),
                 Msg::Input(Event::Mouse(m)) => app.mouse(m, SystemTime::now()),
                 _ => {}
             }
