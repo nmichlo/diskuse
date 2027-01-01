@@ -17,7 +17,7 @@ impl Browser {
         let fmt = |n| units.format(n);
         let mut parts: Vec<Span> = Vec::new();
         let status = self.view.as_ref().map(|v| v.status);
-        // a snapshot, or a full scan runs while no finished tree is shown
+        // a full scan runs, or a snapshot of one is shown
         if self.scanning || status == Some(Status::Scanning) {
             let (bytes, folders) = match (&self.view, self.progress) {
                 (_, Some(progress)) => progress,

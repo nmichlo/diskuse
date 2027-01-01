@@ -128,15 +128,9 @@ impl Browser {
         }
     }
 
-    /// Scans all of the root again, showing it as it grows.
+    /// Scans all of the root again, while the tree shown stays.
     fn rescan_all(&mut self) {
-        // first, so the session's changes are counted against the tree
-        // shown
         self.scan();
-        self.view = None;
-        self.files.clear();
-        self.rows.clear();
-        self.current.clear();
     }
 
     /// Stops a running scan, and saves what it found, so the next run
@@ -150,7 +144,7 @@ impl Browser {
     }
 
     /// Catches up with the scan, taking everything it has sent: shows a
-    /// snapshot of it, unless a saved scan is shown, or once it is done,
+    /// snapshot of it, unless an earlier scan is shown, or once it is done,
     /// its tree, and saves that. Then shows the changes on disk since.
     /// Never waits: [`Env::wake`] says when there is more. Returns whether
     /// a scan still runs.
@@ -174,12 +168,12 @@ impl Browser {
                 self.rescanning = None;
                 self.message = Some(format!("cannot scan: {e}"));
             }
-            // a saved scan shows until the scan is done
+            // a saved scan, or the one before, shows until the scan is done
             Ok(Event::Scanning(tree)) => {
                 self.progress = Some((tree.size(FolderId::ROOT), tree.len()));
-                if !matches!(
+                if matches!(
                     self.view.as_ref().map(|v| v.status),
-                    Some(Status::Saved { .. })
+                    None | Some(Status::Scanning)
                 ) {
                     self.show(tree, Status::Scanning);
                 }

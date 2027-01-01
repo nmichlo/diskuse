@@ -6,7 +6,7 @@ use super::text::fit_keys;
 use super::view::HELP;
 use super::*;
 use crate::style::Styles;
-use diskuse_core::{Reason, ScanOptions};
+use diskuse_core::{Reason, ScanOptions, Stop};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -228,4 +228,50 @@ fn missed_changes_mark_the_tree_stale_until_a_full_rescan() {
     );
     finish(&mut b);
     assert_eq!(title_of(&mut b, now), grown);
+}
+
+/// ```text
+/// root/
+///   a/b/xs    4096
+///   a/b/xl    8192
+///   a/b/f    12288
+/// ```
+///
+/// `S` keeps the folder, the row and the filter, while a snapshot has
+/// only the root, and once the scan is done.
+#[test]
+fn a_full_rescan_keeps_the_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    for (name, len) in [("xs", 4096), ("xl", 8192), ("f", 12288)] {
+        std::fs::write(root.join("a/b").join(name), vec![0; len]).unwrap();
+    }
+    let full = diskuse_core::scan(root, &ScanOptions::default()).unwrap();
+    let mut opts = ScanOptions::default();
+    opts.stop = Stop::new(|| true);
+    let only_root = diskuse_core::scan(root, &opts).unwrap();
+    assert_eq!(only_root.len(), 1);
+
+    let mut b = Browser::new(root, "/s", env(), None, None, false);
+    b.show(full.clone(), Status::Done);
+    let press = |b: &mut Browser, keys: &[KeyCode]| {
+        for &k in keys {
+            assert!(b.key(KeyEvent::from(k), &mut |_, _| Ok(())).is_continue());
+        }
+    };
+    // into `a/b`, then the second row of the two that match
+    press(&mut b, &[KeyCode::Right, KeyCode::Right]);
+    press(&mut b, &[KeyCode::Char('/'), KeyCode::Char('x')]);
+    press(&mut b, &[KeyCode::Enter, KeyCode::Down]);
+    let place = |b: &Browser| (b.cursor_below(), b.cursor, b.filter.clone());
+    let at = (Some(b"a/b/xs".to_vec()), 1, "x".to_string());
+    assert_eq!(place(&b), at);
+
+    press(&mut b, &[KeyCode::Char('S')]);
+    assert_eq!(place(&b), at);
+    b.on_event(Ok(Event::Scanning(only_root)), now());
+    assert_eq!(place(&b), at);
+    b.on_event(Ok(Event::Ready(full)), now());
+    assert_eq!(place(&b), at);
 }
