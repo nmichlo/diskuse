@@ -1,5 +1,5 @@
 ---
-source: crates/diskuse/tests/browse.rs
+source: tests/browse.rs
 ---
 /picks  16.0 KiB
 4 picked, 16.0 KiB in all:

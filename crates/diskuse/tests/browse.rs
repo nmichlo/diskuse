@@ -568,7 +568,8 @@ fn shows_reclaimable_sizes() {
 /// root/
 ///   rust/Cargo.toml          4096
 ///   rust/target/x           16384   cache: cargo, beside Cargo.toml
-///   node_modules/m          12288   cache: npm
+///   package.json                0
+///   node_modules/m          12288   cache: npm, beside package.json
 ///   target/t                 8192   no label, no Cargo.toml beside it
 ///   __pycache__/p            4096   cache: python
 ///   tagged/CACHEDIR.TAG             cache, from the tag
@@ -598,6 +599,7 @@ fn labels_dirs_by_how_safe_deleting_them_is() {
     let files = [
         ("rust/Cargo.toml", 4096),
         ("rust/target/x", 16384),
+        ("package.json", 0),
         ("node_modules/m", 12288),
         ("target/t", 8192),
         ("__pycache__/p", 4096),
@@ -619,7 +621,7 @@ fn labels_dirs_by_how_safe_deleting_them_is() {
     assert_screen!("labels", render_in(WIDE, |f| b.draw(f, now())));
     press(&mut b, &[KeyCode::Down]);
     assert_screen!("labels_on_a_cache", render_in(WIDE, |f| b.draw(f, now())));
-    press(&mut b, &[KeyCode::End, KeyCode::Up]);
+    press(&mut b, &[KeyCode::End, KeyCode::Up, KeyCode::Up]);
     assert_screen!(
         "labels_on_a_known_folder",
         render_in(WIDE, |f| b.draw(f, now()))

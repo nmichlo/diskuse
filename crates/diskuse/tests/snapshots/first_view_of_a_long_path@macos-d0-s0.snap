@@ -1,5 +1,5 @@
 ---
-source: crates/diskuse/tests/browse.rs
+source: tests/browse.rs
 ---
 ~/some-long-folder/some-l…-long-folder/some-folder  1.5 MiB | 2 folders unreadable (d)
    1.5 MiB  97.5% big/                                         1.5 MiB  f
