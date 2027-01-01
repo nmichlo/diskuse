@@ -400,6 +400,10 @@ impl App {
     /// scan.
     pub fn draw(&mut self, frame: &mut Frame, now: SystemTime) {
         self.area = frame.area();
+        // too small for any screen
+        if self.area.height < 4 || self.area.width < 10 {
+            return;
+        }
         if self.help {
             draw_help(frame, Styles::new(self.env.color));
             return;

@@ -1057,6 +1057,40 @@ fn sorts_by_change_on_c() {
     assert_screen!("sorted_by_size", draw(&mut b, now()));
 }
 
+/// Every screen draws at every size up to 12x6, where little or nothing
+/// of it fits.
+#[test]
+fn draws_every_screen_in_a_tiny_window() {
+    let draw_tiny = |app: &mut App| {
+        for (w, h) in (0..=12).flat_map(|w| (0..=6).map(move |h| (w, h))) {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|frame| app.draw(frame, now())).unwrap();
+        }
+    };
+    let f = fixture();
+    let mut app = enter_volume(&f, 0, FullDiskAccess::Missing);
+    draw_tiny(&mut app);
+    press_app(&mut app, &[KeyCode::Esc]);
+    draw_tiny(&mut app);
+    press_app(&mut app, &[KeyCode::Enter]);
+    finish(&mut app);
+    draw_tiny(&mut app);
+    press_app(
+        &mut app,
+        &[KeyCode::Down, KeyCode::Right, KeyCode::Char(' ')],
+    );
+    draw_tiny(&mut app);
+    // the box about a row, the denied dirs, the largest files, the picks,
+    // and the help, each closed by the key that opens it
+    for key in ['i', 'd', 't', 'p', '?'] {
+        press_app(&mut app, &[KeyCode::Char(key)]);
+        draw_tiny(&mut app);
+        press_app(&mut app, &[KeyCode::Char(key)]);
+    }
+    press_app(&mut app, &[KeyCode::Char('/'), KeyCode::Char('z')]);
+    draw_tiny(&mut app);
+}
+
 /// Below the home dir, the title shows the root from `~`.
 #[test]
 fn titles_a_path_below_home_with_a_tilde() {
