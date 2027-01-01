@@ -316,4 +316,12 @@ fn quitting_saves_the_changes_followed() {
     b.on_event(Ok(Event::Changed(scan(), Vec::new())), now());
     b.quit().unwrap();
     assert_eq!(saved(), before + 8192);
+
+    // also while `S` scans, which here has found nothing yet
+    std::fs::write(root.join("h"), vec![1; 4096]).unwrap();
+    b.on_event(Ok(Event::Changed(scan(), Vec::new())), now());
+    let s = KeyEvent::from(KeyCode::Char('S'));
+    assert!(b.key(s, &mut |_, _| Ok(())).is_continue());
+    b.quit().unwrap();
+    assert_eq!(saved(), before + 12288);
 }

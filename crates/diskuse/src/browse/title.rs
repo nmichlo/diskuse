@@ -121,7 +121,10 @@ impl Browser {
                 )));
             }
             // changes in the dirs not shown are not seen since
-            if view.status == Status::Done && self.live.as_ref().is_some_and(|l| !l.follows_all()) {
+            if !self.scanning
+                && view.status == Status::Done
+                && self.live.as_ref().is_some_and(|l| !l.follows_all())
+            {
                 let age = age(now.duration_since(self.scanned).unwrap_or_default());
                 parts.push(Span::raw(format!("scanned {age} ago")));
             }

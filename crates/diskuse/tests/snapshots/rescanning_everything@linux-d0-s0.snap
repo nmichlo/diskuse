@@ -1,7 +1,7 @@
 ---
 source: tests/browse.rs
 ---
-/fixture  scanning 0 B of ~16.0 KiB (0%) | +8.0 KiB since opened 0 s ago | scanned 0 s ago
+/fixture  scanning 0 B of ~16.0 KiB (0%) | +8.0 KiB since opened 0 s ago
   12.0 KiB    +8.0 KiB 75.0% a/                               12.0 KiB  x/
    4.0 KiB             25.0% b/
 
@@ -23,7 +23,6 @@ a/ | 12.0 KiB  own 0 B
 hjkl move  i info  u units  space pick  p picks  r reveal  s/S rescan  / filter  ? help  q quit
 --- styles ---
  0  40..43  DarkGray
- 0  72..75  DarkGray
  1   0..59  Indexed(231) on Indexed(25) BOLD
  1  60..70  Green
  1  70..71  DarkGray

@@ -133,18 +133,17 @@ impl Browser {
         self.scan();
     }
 
-    /// Stops a running scan, and saves what it found. With none running,
-    /// saves the changes followed.
+    /// Stops a running scan. Saves the changes followed since the last
+    /// save, else what the scan found.
     pub fn quit(&mut self) -> io::Result<()> {
         let found = self.live.take().and_then(Live::stop);
         let Some(cache) = &self.env.cache else {
             return Ok(());
         };
-        let tree = match (&found, &self.view) {
-            // a scan stopped early
-            (Some(tree), _) => tree,
-            // changes followed since the last save
-            (None, Some(v)) if v.status == Status::Done && self.unsaved => &v.tree,
+        let tree = match (&self.view, &found) {
+            // also while `S` scans: the tree shown is complete
+            (Some(v), _) if v.status == Status::Done && self.unsaved => &v.tree,
+            (_, Some(tree)) => tree,
             _ => return Ok(()),
         };
         cache.save(&self.root, tree, self.reclaimable).map(|_| ())
