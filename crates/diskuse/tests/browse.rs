@@ -1104,3 +1104,13 @@ fn titles_a_path_below_home_with_a_tilde() {
     finish(&mut app);
     assert_screen!("first_view_below_home", draw_app(&mut app));
 }
+
+/// A root path of 115 characters is cut in the middle to half the width,
+/// so the size and what could not be read show beside it.
+#[test]
+fn cuts_a_long_root_path_in_the_title() {
+    let f = fixture();
+    let long = format!("~/{}some-folder", "some-long-folder/".repeat(6));
+    let mut b = scanned_as(f.dir.path(), &long, Desktop::None, false);
+    assert_screen!("first_view_of_a_long_path", draw(&mut b, now()));
+}

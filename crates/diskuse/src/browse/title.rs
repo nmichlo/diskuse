@@ -1,17 +1,19 @@
 //! The title line: the root, its size or the scan's progress, and what
 //! the tree shown is.
 
-use super::text::{age, join_parts, signed, thousands, width_of};
+use super::text::{age, cut_middle, join_parts, signed, thousands};
 use super::{Browser, Status, View};
 use crate::style::Styles;
 use diskuse_core::{FolderId, ReadTree};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::time::SystemTime;
 
 impl Browser {
     /// The top line: the root, its total, and what to know about it, each
-    /// part after a dim `|`, the parts with nothing to say left out, and
-    /// in `width` columns the last ones that do not fit.
+    /// part after a dim `|`, the parts with nothing to say left out. In
+    /// `width` columns, a path too long is cut in the middle, and the last
+    /// parts that still do not fit are left out.
     pub(super) fn title(&self, now: SystemTime, styles: &Styles, width: usize) -> Line<'static> {
         let units = self.env.units;
         let fmt = |n| units.format(n);
@@ -133,16 +135,19 @@ impl Browser {
                 String::from_utf8_lossy(dir)
             )));
         }
-        // on a narrow screen the last parts go, down to the first
-        let room = width.saturating_sub(width_of(&self.display) + 2);
-        let fits = |parts: &[Span]| {
-            let text: usize = parts.iter().map(Span::width).sum();
-            text + 3 * parts.len().saturating_sub(1) <= room
+        let mut spans = vec![Span::raw(self.display.clone())];
+        let fits = |path: &[Span], parts: &[Span]| {
+            let text: usize = path.iter().chain(parts).map(Span::width).sum();
+            text + 2 + 3 * parts.len().saturating_sub(1) <= width
         };
-        while !fits(&parts) && parts.len() > 1 {
+        // on a narrow screen a long path is cut to half of it, then the
+        // last parts go, down to the first
+        if !fits(&spans, &parts) {
+            spans = cut_middle(&self.display, width / 2, Style::new(), styles);
+        }
+        while !fits(&spans, &parts) && parts.len() > 1 {
             parts.pop();
         }
-        let mut spans = vec![Span::raw(self.display.clone())];
         if !parts.is_empty() {
             spans.push(Span::raw("  "));
         }
