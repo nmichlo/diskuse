@@ -11,8 +11,11 @@ const LEN: usize = 1 << BITS;
 
 #[derive(Clone, Debug)]
 pub struct Chunks<T> {
-    /// Each full but the last, whose rest is `T::default()`.
-    chunks: Vec<Arc<[T; LEN]>>,
+    /// Each full but the last, whose rest is `T::default()`. Boxed, as the
+    /// counts of an `Arc` beside 4 KiB take malloc's next size, 17 to 25%
+    /// more.
+    #[allow(clippy::redundant_allocation)]
+    chunks: Vec<Arc<Box<[T; LEN]>>>,
     len: usize,
 }
 
@@ -34,10 +37,10 @@ impl<T: Copy + Default> Chunks<T> {
     pub fn build(len: usize, mut f: impl FnMut(usize) -> T) -> Self {
         let chunks = (0..len.div_ceil(LEN))
             .map(|c| {
-                Arc::new(std::array::from_fn(|i| {
+                Arc::new(Box::new(std::array::from_fn(|i| {
                     let at = (c << BITS) + i;
                     if at < len { f(at) } else { T::default() }
-                }))
+                })))
             })
             .collect();
         Self { chunks, len }
@@ -57,7 +60,7 @@ impl<T: Copy + Default> Chunks<T> {
 
     pub fn push(&mut self, value: T) {
         if self.len & (LEN - 1) == 0 {
-            self.chunks.push(Arc::new([T::default(); LEN]));
+            self.chunks.push(Arc::new(Box::new([T::default(); LEN])));
         }
         self.len += 1;
         *self.at(self.len - 1) = value;

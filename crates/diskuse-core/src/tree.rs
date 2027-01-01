@@ -53,9 +53,6 @@ impl Record {
     pub const DENIED: u16 = 1 << 0;
     /// On another device than the root, so not descended into (`du -x`).
     pub const OTHER_DEVICE: u16 = 1 << 1;
-    /// Never in a record: some descendant is [`Record::DENIED`], see
-    /// [`ReadTree::partial`].
-    pub const PARTIAL: u16 = 1 << 2;
     /// Gone since the scan, like everything below it. Its `own` is 0, and
     /// [`ReadTree::children`] leaves it out. No other bit is set.
     pub const REMOVED: u16 = 1 << 3;
