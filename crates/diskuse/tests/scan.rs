@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// Runs `diskuse <cmd> <path> <args>` with its saved scans in `cache`, so
 /// tests never touch the user's cache dir.
@@ -574,6 +575,39 @@ fn accessed(path: &Path) -> (i64, i64) {
     use std::os::unix::fs::MetadataExt;
     let m = fs::metadata(path).unwrap();
     (m.atime(), m.atime_nsec())
+}
+
+/// The first SIGINT only stops the scan, which hangs here writing to a pipe
+/// no one reads; the second ends the process.
+#[test]
+fn a_second_sigint_ends_the_process() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = wide();
+    let cache = tempfile::tempdir().unwrap();
+    let mut child = spawn(cache.path(), "scan", dir.path());
+    let pid = Pid::from_raw(child.id() as i32).unwrap();
+    // the exit code, once there is one or after `wait`
+    let mut code = |wait: Duration| {
+        let start = Instant::now();
+        loop {
+            match child.try_wait().unwrap() {
+                None if start.elapsed() < wait => std::thread::sleep(Duration::from_millis(5)),
+                status => return status.map(|s| s.code()),
+            }
+        }
+    };
+    // saved, so its handlers are set and it only has to write
+    while saved(cache.path()).is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kill_process(pid, Signal::INT).unwrap();
+    let first = code(Duration::from_millis(500));
+    kill_process(pid, Signal::INT).unwrap();
+    let second = code(Duration::from_secs(10));
+    // or it stays if this fails
+    let _ = child.kill();
+    assert_eq!((first, second), (None, Some(Some(130))));
 }
 
 /// SIGTERM stops a running scan, which prints and saves what it found,

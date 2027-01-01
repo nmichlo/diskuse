@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Parser)]
 #[command(version, about, args_conflicts_with_subcommands = true)]
@@ -198,8 +198,13 @@ fn scan(
 ) -> u8 {
     // the number of the signal that stopped the scan, if one did
     let signal = Arc::new(AtomicUsize::new(0));
+    let again = Arc::new(AtomicBool::new(false));
     for sig in [SIGINT, SIGTERM] {
-        // only fails for signals that cannot be caught
+        // these only fail for signals that cannot be caught.
+        // the second one ends the process, as when a read or a write hangs
+        signal_hook::flag::register_conditional_shutdown(sig, 128 + sig, Arc::clone(&again))
+            .unwrap();
+        signal_hook::flag::register(sig, Arc::clone(&again)).unwrap();
         signal_hook::flag::register_usize(sig, Arc::clone(&signal), sig as usize).unwrap();
     }
     let listed = AtomicUsize::new(0);
