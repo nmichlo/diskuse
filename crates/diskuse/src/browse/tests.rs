@@ -222,6 +222,20 @@ fn missed_changes_mark_the_tree_stale_until_a_full_rescan() {
         grown.replacen(" | ", &format!(" | {stale} | "), 1)
     );
 
+    // a second loss: a dir listed after the first is out of date again
+    let listed_since = b"listed since".to_vec();
+    b.stale.as_mut().unwrap().listed.insert(listed_since);
+    let later = now + Duration::from_secs(600);
+    b.on_event(Ok(Event::Missed(Reason::Dropped, root.into())), later);
+    let Stale {
+        since,
+        moved,
+        listed,
+    } = b.stale.as_ref().unwrap();
+    // the root, shown, was listed again
+    let shown = HashSet::from([Vec::new()]);
+    assert_eq!((*since, *moved, listed), (now, false, &shown));
+
     assert!(
         b.key(KeyEvent::from(KeyCode::Char('S')), &mut |_, _| Ok(()))
             .is_continue()

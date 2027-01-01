@@ -214,12 +214,15 @@ impl Browser {
             // nothing is scanned again unless asked: the title says so, and
             // the dirs shown are listed again
             Ok(Event::Missed(why, _)) => {
-                let stale = self.stale.get_or_insert_with(|| Stale {
-                    since: now,
-                    moved: false,
+                let moved =
+                    why == Reason::RootMoved || self.stale.as_ref().is_some_and(|s| s.moved);
+                let since = self.stale.as_ref().map_or(now, |s| s.since);
+                // folders listed after an earlier loss are out of date again
+                self.stale = Some(Stale {
+                    since,
+                    moved,
                     listed: HashSet::new(),
                 });
-                stale.moved |= why == Reason::RootMoved;
                 self.refresh();
             }
             // an event the library has since this was written: nothing
