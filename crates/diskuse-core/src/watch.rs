@@ -58,6 +58,13 @@ impl Changes {
     pub fn is_empty(&self) -> bool {
         self.changed.is_empty() && self.rescan.is_empty() && self.dirs.is_empty()
     }
+
+    /// Adds `other`, changes of the same tree.
+    pub fn merge(&mut self, other: Changes) {
+        self.changed.extend(other.changed);
+        self.rescan.extend(other.rescan);
+        self.dirs.extend(other.dirs);
+    }
 }
 
 pub(crate) enum Poll {
