@@ -978,7 +978,9 @@ fn rescans_the_selected_dir_or_all() {
 ///
 /// `space` picks the item at the cursor, marked `*`, and `p` lists the
 /// picks with their sizes now. They are saved, so a later browser has
-/// them, and one deleted since shows as gone.
+/// them, and one deleted since shows as gone. One inside another counts
+/// once in the total: `a/x/f` (4096) goes with `a/x/`, and that with
+/// `a/`, but `ab/` does not.
 #[test]
 fn picks_items_and_lists_them() {
     let dir = tempdir();
@@ -987,9 +989,10 @@ fn picks_items_and_lists_them() {
     file(&root.join("a/f"), 8192);
     file(&root.join("g"), 4096);
     let cache = tempdir();
+    let store = CacheDir::at(cache.path().into());
     let browse = || {
         let env = Env {
-            cache: Some(CacheDir::at(cache.path().into())),
+            cache: Some(store.clone()),
             ..env(Desktop::None)
         };
         let mut b = Browser::new(root, "/picks", env, None, None, false);
@@ -1013,6 +1016,17 @@ fn picks_items_and_lists_them() {
     assert_screen!("picks_with_one_gone", draw(&mut b, now()));
     press(&mut b, &[KeyCode::Char(' ')]);
     assert_screen!("picks_after_unpicking", draw(&mut b, now()));
+    drop(b);
+
+    fs::create_dir(root.join("a/x")).unwrap();
+    fs::create_dir(root.join("ab")).unwrap();
+    file(&root.join("a/x/f"), 4096);
+    file(&root.join("ab/f"), 4096);
+    let picks = ["a", "a/x", "a/x/f", "ab"].map(|p| p.as_bytes().to_vec());
+    store.save_picks(root, &picks).unwrap();
+    let mut b = browse();
+    press(&mut b, &[KeyCode::Char('p')]);
+    assert_screen!("picks_inside_picks", draw(&mut b, now()));
 }
 
 /// ```text

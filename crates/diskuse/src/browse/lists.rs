@@ -171,7 +171,16 @@ pub(super) fn picks(
         }
     };
     let sizes: Vec<Option<u64>> = picks.iter().map(|p| size(p)).collect();
-    let total: u64 = sizes.iter().flatten().sum();
+    // a pick inside another one goes with it
+    let inside = |p: &[u8]| {
+        picks
+            .iter()
+            .any(|q| p.len() > q.len() && p.starts_with(q) && (q.is_empty() || p[q.len()] == b'/'))
+    };
+    let total: u64 = (picks.iter().zip(&sizes))
+        .filter(|(p, _)| !inside(p))
+        .filter_map(|(_, size)| *size)
+        .sum();
     let head = match picks.len() {
         0 => "nothing picked: space picks the item at the cursor".into(),
         n => format!("{n} picked, {} in all:", units.format(total)),
