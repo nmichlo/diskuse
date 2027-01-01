@@ -509,6 +509,22 @@ fn a_stopped_scan_is_marked_and_the_next_one_is_full() {
     }
 }
 
+/// A stopped scan is printed, but the complete one saved before is kept.
+#[test]
+fn a_stopped_scan_never_replaces_a_complete_one() {
+    let f = fixture();
+    let root = f.dir.path();
+    let cache = tempfile::tempdir().unwrap();
+    ok(diskuse(cache.path(), "scan", root, &[]));
+    let out = diskuse(cache.path(), "scan", root, &["--stop-after", "1"]);
+    let kept = "diskuse: kept the complete scan saved before\n";
+    assert_eq!(
+        (String::from_utf8(out.stderr).unwrap(), out.status.code()),
+        (kept.into(), Some(0))
+    );
+    assert_eq!(ok(diskuse(cache.path(), "show", root, &[])), f.expected);
+}
+
 /// The access time of `path`, which listing it moves when older than its
 /// modification time, as after creating entries in it.
 fn accessed(path: &Path) -> (i64, i64) {

@@ -214,8 +214,10 @@ fn scan(
     output.print(&tree);
     // the printed result stands even if it cannot be saved
     let saved = CacheDir::from_env().and_then(|cache| cache.save(path, &tree, opts.reclaimable));
-    if let Err(e) = saved {
-        eprintln!("diskuse: warning: scan not saved: {e}");
+    match saved {
+        Ok(true) => {}
+        Ok(false) => eprintln!("diskuse: kept the complete scan saved before"),
+        Err(e) => eprintln!("diskuse: warning: scan not saved: {e}"),
     }
     // like a shell reports a process the signal ended
     match signal.load(Ordering::Relaxed) {

@@ -133,22 +133,21 @@ impl Browser {
         self.scan();
     }
 
-    /// Stops a running scan, and saves what it found, so the next run
-    /// finishes it. With none running, saves the changes followed.
+    /// Stops a running scan, and saves what it found. With none running,
+    /// saves the changes followed.
     pub fn quit(&mut self) -> io::Result<()> {
         let found = self.live.take().and_then(Live::stop);
         let Some(cache) = &self.env.cache else {
             return Ok(());
         };
-        match (found, &self.view) {
+        let tree = match (&found, &self.view) {
             // a scan stopped early
-            (Some(tree), _) => cache.save(&self.root, &tree, self.reclaimable),
+            (Some(tree), _) => tree,
             // changes followed since the last save
-            (None, Some(v)) if v.status == Status::Done && self.unsaved => {
-                cache.save(&self.root, &v.tree, self.reclaimable)
-            }
-            _ => Ok(()),
-        }
+            (None, Some(v)) if v.status == Status::Done && self.unsaved => &v.tree,
+            _ => return Ok(()),
+        };
+        cache.save(&self.root, tree, self.reclaimable).map(|_| ())
     }
 
     /// Catches up with the scan, taking everything it has sent: shows a
@@ -446,7 +445,7 @@ impl Browser {
             return;
         };
         match cache.save(&self.root, tree, self.reclaimable) {
-            Ok(()) => self.unsaved = false,
+            Ok(_) => self.unsaved = false,
             Err(e) => self.message = Some(format!("warning: scan not saved: {e}")),
         }
     }

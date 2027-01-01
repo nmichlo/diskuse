@@ -93,12 +93,17 @@ impl CacheDir {
         Ok(Self(Path::new(&home).join(".cache/diskuse")))
     }
 
-    /// Saves `tree`, the scan of `root`, over any earlier save of it. Readers
-    /// see the old file or the new one, never half of one.
-    pub fn save(&self, root: &Path, tree: &Tree, reclaimable: bool) -> io::Result<()> {
+    /// Saves `tree`, the scan of `root`, over any earlier save of it, but never
+    /// a stopped scan over a complete one: returns whether it was saved.
+    pub fn save(&self, root: &Path, tree: &Tree, reclaimable: bool) -> io::Result<bool> {
         let (canonical, stem) = key(root)?;
+        let complete = |f: SavedFile| f.check().is_some_and(|s| !s.tree.is_stopped());
+        if tree.stopped && self.read(root)?.is_some_and(complete) {
+            return Ok(false);
+        }
         let bytes = encode(&canonical, tree, reclaimable);
-        self.write(&format!("{stem}.scan"), &bytes)
+        self.write(&format!("{stem}.scan"), &bytes)?;
+        Ok(true)
     }
 
     /// Saves the paths picked below `root` ([`crate::Browser`]), each
