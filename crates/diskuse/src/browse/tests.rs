@@ -289,3 +289,31 @@ fn a_full_rescan_keeps_the_place() {
     b.on_event(Ok(Event::Ready(full)), now());
     assert_eq!(place(&b), at);
 }
+
+/// A file made while the tree is followed is in what quitting saves.
+#[test]
+fn quitting_saves_the_changes_followed() {
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = dir.path();
+    std::fs::write(root.join("f"), vec![1; 4096]).unwrap();
+    let store = CacheDir::at(cache.path().into());
+    let env = Env {
+        cache: Some(store.clone()),
+        ..env()
+    };
+    let saved = || {
+        let saved = store.load(root).unwrap().unwrap();
+        saved.tree.size(FolderId::ROOT)
+    };
+    let scan = || diskuse_core::scan(root, &ScanOptions::default()).unwrap();
+    let mut b = Browser::new(root, "/s", env, None, None, false);
+    let first = scan();
+    let before = first.size(FolderId::ROOT);
+    b.on_event(Ok(Event::Ready(first)), now());
+    assert_eq!(saved(), before);
+
+    std::fs::write(root.join("g"), vec![1; 8192]).unwrap();
+    b.on_event(Ok(Event::Changed(scan(), Vec::new())), now());
+    b.quit().unwrap();
+    assert_eq!(saved(), before + 8192);
+}

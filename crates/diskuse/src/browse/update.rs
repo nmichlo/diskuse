@@ -134,11 +134,19 @@ impl Browser {
     }
 
     /// Stops a running scan, and saves what it found, so the next run
-    /// finishes it.
+    /// finishes it. With none running, saves the changes followed.
     pub fn quit(&mut self) -> io::Result<()> {
-        let tree = self.live.take().and_then(Live::stop);
-        match (&self.env.cache, tree) {
-            (Some(cache), Some(tree)) => cache.save(&self.root, &tree, self.reclaimable),
+        let found = self.live.take().and_then(Live::stop);
+        let Some(cache) = &self.env.cache else {
+            return Ok(());
+        };
+        match (found, &self.view) {
+            // a scan stopped early
+            (Some(tree), _) => cache.save(&self.root, &tree, self.reclaimable),
+            // changes followed since the last save
+            (None, Some(v)) if v.status == Status::Done && self.unsaved => {
+                cache.save(&self.root, &v.tree, self.reclaimable)
+            }
             _ => Ok(()),
         }
     }
@@ -206,6 +214,7 @@ impl Browser {
                 if let (Some(base), Some(old)) = (&mut self.baseline, &self.view) {
                     base.carry(&old.tree, &tree);
                 }
+                self.unsaved = true;
                 if self.rescanning.take().is_some() {
                     self.save(&tree);
                 }
@@ -433,10 +442,12 @@ impl Browser {
     }
 
     fn save(&mut self, tree: &Tree) {
-        if let Some(cache) = &self.env.cache
-            && let Err(e) = cache.save(&self.root, tree, self.reclaimable)
-        {
-            self.message = Some(format!("warning: scan not saved: {e}"));
+        let Some(cache) = &self.env.cache else {
+            return;
+        };
+        match cache.save(&self.root, tree, self.reclaimable) {
+            Ok(()) => self.unsaved = false,
+            Err(e) => self.message = Some(format!("warning: scan not saved: {e}")),
         }
     }
 
