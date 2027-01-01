@@ -30,9 +30,23 @@ impl Baseline {
             true => old.len(),
             false => 0,
         };
-        let mut sizes = self.sizes.clone();
-        sizes.truncate(from);
+        if from == new.len() {
+            return;
+        }
+        // the sizes of `old`'s dirs: the same where `new` numbers alike
+        let was_sizes = match from {
+            0 => std::mem::take(&mut self.sizes),
+            _ => Vec::new(),
+        };
+        let mut sizes = match from {
+            0 => vec![0; new.len()],
+            _ => std::mem::take(&mut self.sizes),
+        };
         sizes.resize(new.len(), 0);
+        let size = |sizes: &[u64], o: FolderId| {
+            let of = if from == 0 { &was_sizes[..] } else { sizes };
+            of.get(o.index()).copied().unwrap_or(0)
+        };
         // the dir of `old` each folder of `new` from `from` is at
         let mut was: HashMap<FolderId, FolderId> = HashMap::new();
         // children of dirs of `old` by name, built when first needed
@@ -55,7 +69,7 @@ impl Baseline {
             };
             if let Some(o) = at {
                 was.insert(k, o);
-                sizes[k.index()] = self.size(o);
+                sizes[k.index()] = size(&sizes, o);
             }
         }
         self.sizes = sizes;

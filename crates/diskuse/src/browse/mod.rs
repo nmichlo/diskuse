@@ -42,6 +42,7 @@ use diskuse_core::{
 };
 use lists::{Picks, Top};
 use ratatui::layout::Rect;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -223,8 +224,8 @@ struct View {
     tree: Tree,
     /// Path and id of every denied dir, by path.
     denied: Vec<(Vec<u8>, FolderId)>,
-    /// `(bytes, path)` of the largest files, largest first.
-    largest: Vec<(u64, Vec<u8>)>,
+    /// `(bytes, path)` of the largest files, largest first, once asked for.
+    largest: OnceCell<Vec<(u64, Vec<u8>)>>,
     status: Status,
     /// Shows reclaimable sizes.
     reclaimable: bool,
@@ -244,19 +245,33 @@ enum Status {
 
 impl View {
     fn new(tree: Tree, status: Status, reclaimable: bool) -> Self {
-        let mut denied: Vec<_> = (tree.ids().filter(|&i| tree.error(i).is_some()))
-            .map(|i| (dir_path(&tree, i), i))
-            .collect();
+        let mut denied = Vec::new();
+        // only down to where something is denied
+        let mut stack = vec![FolderId::ROOT];
+        while let Some(i) = stack.pop() {
+            if tree.error(i).is_some() {
+                denied.push((dir_path(&tree, i), i));
+            }
+            if tree.partial(i) {
+                stack.extend(tree.children(i));
+            }
+        }
         denied.sort_unstable();
         Self {
             denied,
-            largest: (tree.largest_files(LARGEST).into_iter())
-                .map(|(path, bytes)| (bytes, path.into_os_string().into_vec()))
-                .collect(),
+            largest: OnceCell::new(),
             tree,
             status,
             reclaimable,
         }
+    }
+
+    fn largest(&self) -> &[(u64, Vec<u8>)] {
+        self.largest.get_or_init(|| {
+            (self.tree.largest_files(LARGEST).into_iter())
+                .map(|(path, bytes)| (bytes, path.into_os_string().into_vec()))
+                .collect()
+        })
     }
 }
 

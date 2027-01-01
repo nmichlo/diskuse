@@ -36,7 +36,7 @@ pub(super) struct Top {
 impl Top {
     /// The paths of `view`'s largest files not found gone.
     pub(super) fn paths<'a>(&'a self, view: &'a View) -> impl Iterator<Item = &'a [u8]> {
-        let paths = view.largest.iter().map(|(_, path)| &path[..]);
+        let paths = view.largest().iter().map(|(_, path)| &path[..]);
         paths.filter(|p| self.there.get(*p) != Some(&false))
     }
 }
@@ -83,7 +83,7 @@ pub(super) fn top_files(
     styles: &Styles,
     units: Units,
 ) {
-    if view.largest.is_empty() && view.status == Status::Scanning {
+    if view.largest().is_empty() && view.status == Status::Scanning {
         buf.set_stringn(
             area.x,
             area.y,
@@ -97,7 +97,7 @@ pub(super) fn top_files(
     top.offset = scroll(top.offset, top.cursor, height);
     // every row down to the last drawn is checked
     let mut shown = Vec::new();
-    for (size, path) in &view.largest {
+    for (size, path) in view.largest() {
         if shown.len() == top.offset + height {
             break;
         }
