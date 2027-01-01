@@ -20,7 +20,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::{fmt, io};
 
@@ -286,7 +286,7 @@ impl Gate {
     fn visited(&self) {
         if self.pending.fetch_sub(1, Relaxed) == 1 {
             // under the lock, so no waiter checks and then misses it
-            let _done = self.done.lock().unwrap();
+            let _done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
             self.wake.notify_all();
         }
     }
@@ -327,6 +327,15 @@ impl Gate {
                 self.wake.notify_all();
             }
         }
+    }
+}
+
+/// Runs its closure when dropped, so also when the code after it panics.
+struct Defer<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
@@ -411,9 +420,12 @@ impl Walk {
             if let Some(range) = self.gate.range {
                 t.spawn(move || self.gate.tune(range));
             }
+            let _done = Defer(|| {
+                let done = self.gate.done.lock();
+                *done.unwrap_or_else(PoisonError::into_inner) = true;
+                self.gate.wake.notify_all();
+            });
             pool.scope(op);
-            *self.gate.done.lock().unwrap() = true;
-            self.gate.wake.notify_all();
         });
     }
 
@@ -453,6 +465,7 @@ impl Walk {
             self.gate.wait();
             return;
         }
+        let _visited = Defer(|| self.gate.visited());
         if self.stop.now() {
             self.stopped.store(true, Relaxed);
         } else {
@@ -467,7 +480,6 @@ impl Walk {
                 }
             }
         }
-        self.gate.visited();
     }
 
     fn deny(&self, parent: u32, name: u32, ino: u64, own: Own, e: Errno) -> u32 {
@@ -665,6 +677,10 @@ impl Tree {
         let mut new = Vec::new();
         // parents first, so a dir gone with its parent is not listed
         for &d in &dirty {
+            // only when this live view ends, and its tree with it
+            if opts.stop.now() {
+                break;
+            }
             if !self.gone(d) {
                 let kids = self.relist(&root, d, index.children(d), opts);
                 if !kids.is_empty() {
@@ -815,13 +831,16 @@ impl Tree {
         }
         let mut fresh = Vec::new();
         for path in &changes.rescan {
-            let (d, _) = find(path);
-            if d == 0 {
+            let (d, exact) = find(path);
+            if exact && d == 0 {
                 return None;
             }
             if self.record(d).flags & Record::OTHER_DEVICE == 0 {
                 dirty.insert(d);
-                fresh.push(d);
+                // else what is missing is new in `d`, and scanned whole
+                if exact {
+                    fresh.push(d);
+                }
             }
         }
         Some((dirty, fresh))
@@ -988,6 +1007,8 @@ mod tests {
     use proptest::prelude::*;
     use proptest::test_runner::TestRunner;
     use std::fs;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::mpsc;
 
     /// How many sets of changes are tried.
     const CASES: u32 = 256;
@@ -1137,6 +1158,86 @@ mod tests {
         };
         tree.apply(&changes, &opts, &pool).unwrap();
         assert_eq!(folders(&tree), folders(&scan(root, &opts).unwrap()));
+    }
+
+    /// The OS says to scan everything below a folder again: one in the tree,
+    /// and one new right below the root, which takes no full scan.
+    #[test]
+    fn a_folder_to_scan_again_takes_no_full_scan() {
+        let opts = ScanOptions::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("old/a/b")).unwrap();
+        let pool = Pool::new(&opts).unwrap();
+        let mut tree = scan(root, &opts).unwrap();
+        fs::create_dir_all(root.join("new/c")).unwrap();
+        for (path, name) in [("old/a/b/f", "old"), ("new/c/f", "new")] {
+            fs::write(root.join(path), vec![7; 8192]).unwrap();
+            let changes = Changes {
+                rescan: vec![name.as_bytes().into()],
+                ..Changes::default()
+            };
+            let applied = tree.apply(&changes, &opts, &pool);
+            assert_eq!(applied.map(|_| ()).map_err(|e| format!("{e:?}")), Ok(()));
+        }
+        assert_eq!(folders(&tree), folders(&scan(root, &opts).unwrap()));
+    }
+
+    /// An update of 100 folders, told to stop once it listed 10, lists no
+    /// more.
+    #[test]
+    fn a_large_update_stops_when_told_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names: Vec<String> = (0..100).map(|k| k.to_string()).collect();
+        for name in &names {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let asked = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&asked);
+        let opts = ScanOptions {
+            stop: Stop::new(move || n.fetch_add(1, Relaxed) >= 10),
+            ..ScanOptions::default()
+        };
+        let mut tree = scan(root, &ScanOptions::default()).unwrap();
+        for name in &names {
+            fs::write(root.join(name).join("f"), vec![7; 4096]).unwrap();
+        }
+        let changes = Changes {
+            changed: names.iter().map(|n| n.as_bytes().into()).collect(),
+            ..Changes::default()
+        };
+        let applied = tree.apply(&changes, &opts, &Pool::new(&opts).unwrap());
+        // the root, which holds them all, and 9 of them
+        let changed = applied.unwrap().deltas.map(|d| d.len());
+        assert_eq!((asked.load(Relaxed), changed), (11, Some(9)));
+    }
+
+    /// A panic in one scan thread ends the scan: no other waits for ever.
+    #[test]
+    fn a_panic_in_a_scan_thread_ends_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        for k in 0..8 {
+            fs::create_dir(dir.path().join(k.to_string())).unwrap();
+        }
+        let root = dir.path().to_path_buf();
+        let asked = AtomicUsize::new(0);
+        let opts = ScanOptions {
+            stop: Stop::new(move || match asked.fetch_add(1, Relaxed) {
+                2 => panic!("in a scan thread"),
+                _ => false,
+            }),
+            ..ScanOptions::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let scanned = catch_unwind(AssertUnwindSafe(|| scan(&root, &opts).is_ok()));
+            tx.send(scanned.map_err(|e| e.downcast_ref::<&str>().map(|s| s.to_string())))
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Err(Some("in a scan thread".into())))
+        );
     }
 
     /// After any changes on disk, a tree brought up to date with the dirs

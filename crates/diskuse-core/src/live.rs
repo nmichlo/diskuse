@@ -6,9 +6,11 @@
 //! [`Handler`], and takes [`Live`]'s commands as messages, so no caller
 //! ever waits on a scan or holds a lock.
 //!
-//! Only changes the OS reports are applied ([`crate::watch`]). When it
-//! says it missed some, that is reported ([`Event::Missed`]) and nothing
-//! is scanned: whoever handles the events decides ([`Live::rescan`]).
+//! Only changes the OS reports are applied ([`crate::watch`]). A folder it
+//! names to scan again is scanned again with them. When it says it missed
+//! some anywhere, only a full scan finds them: that is reported
+//! ([`Event::Missed`]), and whoever handles the events decides
+//! ([`Live::rescan`]).
 //! Where the OS keeps no record of a whole tree and its folders cannot
 //! all be watched (Linux), only those given to [`Live::follow`] are
 //! followed.
@@ -17,8 +19,6 @@ use crate::read::FolderId;
 use crate::scan::{ApplyError, Pool, ScanError, ScanOptions, Stop, walk_root};
 use crate::tree::{Progress, Raw, Tree, below};
 use crate::watch::{Changes, DirWatch, Poll, TreeWatch, Watch};
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -38,8 +38,10 @@ pub enum Event {
     /// went, with by how many bytes, by path. Empty if only folders of 0
     /// bytes did.
     Changed(Tree, Vec<(PathBuf, i64)>),
-    /// Changes at or below this path were missed, so the tree may be out
-    /// of date there, until a [`Live::rescan`]. Later changes still come.
+    /// Changes at or below this path, the root, were missed, so the tree
+    /// may be out of date there, until a [`Live::rescan`]. Later changes
+    /// still come. A folder below it that the OS says to scan again is
+    /// scanned, and comes as `Changed`.
     Missed(Reason, PathBuf),
 }
 
@@ -55,7 +57,7 @@ pub enum Reason {
     RootMoved,
     /// macOS did not replay the changes made while scanning within 30 s.
     NoReplay,
-    /// The OS merged the changes below a folder into "scan it again".
+    /// The OS merged the changes below the root into "scan it again".
     MustScan,
 }
 
@@ -183,6 +185,7 @@ pub fn live(root: &Path, opts: LiveOptions, handler: impl Handler) -> Live {
         rx,
         pool: None,
         state: State::Done,
+        retry: None,
     };
     Live {
         tx,
@@ -302,6 +305,9 @@ struct Worker {
     /// The threads of every scan and update, once they could be started.
     pool: Option<Arc<Pool>>,
     state: State,
+    /// Changes not applied yet, as the root could not be opened. Their ids
+    /// stay right: the tree is as it was.
+    retry: Option<Changes>,
 }
 
 impl Worker {
@@ -369,6 +375,8 @@ impl Worker {
             })
         });
         self.shared.follows_all.store(false, Ordering::Relaxed);
+        // the scan finds them, and numbers the folders anew
+        self.retry = None;
         self.state = State::Scanning(Job {
             thread,
             progress: None,
@@ -404,7 +412,7 @@ impl Worker {
                     dirs: of(tree, &dirs),
                     ..Changes::default()
                 };
-                self.apply(&changes, false);
+                self.apply(changes, false);
             }
             // its own scan, done when its thread is
             (Msg::Rescan(FolderId::ROOT), State::Following { .. }) => self.start(),
@@ -415,7 +423,7 @@ impl Worker {
                         ..Changes::default()
                     };
                     log::info!("live: scanning {} again", tree.path_at(dir).display());
-                    self.apply(&changes, true);
+                    self.apply(changes, true);
                 }
                 self.scanned();
             }
@@ -446,16 +454,17 @@ impl Worker {
             },
         };
         match poll {
+            Poll::Wait if self.retry.is_some() => self.apply(Changes::default(), false),
             Poll::Wait => {}
             Poll::Lost(why) => self.missed(why, self.root.clone()),
             Poll::Changes(mut changes) => {
-                // not scanned again by itself: whoever listens decides
-                for path in std::mem::take(&mut changes.rescan) {
-                    let below = Path::new(OsStr::from_bytes(&path));
-                    self.missed(Reason::MustScan, self.root.join(below));
+                // the root itself: only a full scan, which the listener decides on
+                if changes.rescan.iter().any(|p| p.is_empty()) {
+                    changes.rescan.clear();
+                    self.missed(Reason::MustScan, self.root.clone());
                 }
-                if !changes.is_empty() {
-                    self.apply(&changes, false);
+                if !changes.is_empty() || self.retry.is_some() {
+                    self.apply(changes, false);
                 }
             }
         }
@@ -466,16 +475,22 @@ impl Worker {
         self.emit(Ok(Event::Missed(why, path)));
     }
 
-    /// Brings the tree up to date with `changes`, and reports what changed
-    /// if anything did, or if `always`.
-    fn apply(&mut self, changes: &Changes, always: bool) {
+    /// Brings the tree up to date with `changes`, after those of an update
+    /// that failed, and reports what changed if anything did, or if
+    /// `always`. If it fails, they are kept for the next tick, and the
+    /// first time that is reported.
+    fn apply(&mut self, changes: Changes, always: bool) {
         let opts = self.options();
         let pool = Arc::clone(self.pool.as_ref().unwrap());
         let State::Following { tree, follow } = &mut self.state else {
             return;
         };
+        let failed = self.retry.take();
+        let first = failed.is_none();
+        let mut all = failed.unwrap_or_default();
+        all.merge(changes);
         let started = Instant::now();
-        let applied = tree.apply(changes, &opts, &pool);
+        let applied = tree.apply(&all, &opts, &pool);
         if let Follow::Shown(dirs) = &mut **follow {
             dirs.listed(started.elapsed());
         }
@@ -497,7 +512,12 @@ impl Worker {
             // the changes reach the root: reported, like every scan that
             // only a caller starts
             Err(ApplyError::FullScan) => self.missed(Reason::MustScan, self.root.clone()),
-            Err(ApplyError::Scan(e)) => self.emit(Err(e)),
+            Err(ApplyError::Scan(e)) => {
+                self.retry = Some(all);
+                if first {
+                    self.emit(Err(e));
+                }
+            }
         }
     }
 
@@ -558,4 +578,73 @@ fn shared(tree: &Tree) -> Tree {
     let mut copy = tree.clone();
     copy.links.clear();
     copy
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // the test makes and changes a tree of files
+mod tests {
+    use super::*;
+    use crate::read::ReadTree;
+    use crate::scan::scan;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Every folder by path, with its size and own bytes.
+    fn folders(tree: &Tree) -> Vec<(PathBuf, u64, u64)> {
+        (tree.ids())
+            .map(|k| (tree.path(k), tree.size(k), tree.own(k)))
+            .collect()
+    }
+
+    /// A change reported while the root cannot be opened is applied once
+    /// it can, and the error comes once. The worker is run by hand, with
+    /// no changes from the OS.
+    #[test]
+    fn a_failed_update_keeps_its_changes() {
+        // root opens any dir
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("a")).unwrap();
+        let opts = LiveOptions::default();
+        let tree = scan(root, &opts.scan).unwrap();
+        let a = tree.find(Path::new("a")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (events, handled) = mpsc::channel();
+        let mut worker = Worker {
+            root: root.into(),
+            pool: Some(Arc::new(Pool::new(&opts.scan).unwrap())),
+            opts,
+            handler: Box::new(events),
+            shared: Arc::default(),
+            tx,
+            rx,
+            state: State::Following {
+                tree: Box::new(tree),
+                follow: Box::new(Follow::Shown(DirWatch::new(false))),
+            },
+            retry: None,
+        };
+        fs::write(root.join("a/new"), vec![7; 8192]).unwrap();
+        let mode = |m| fs::set_permissions(root, Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        worker.on(Msg::Relist(vec![a]));
+        worker.tick();
+        worker.tick();
+        mode(0o755);
+        worker.tick();
+        worker.tick();
+        let got: Vec<_> = (handled.try_iter())
+            .map(|e| match e {
+                Ok(Event::Changed(tree, _)) => Ok(folders(&tree)),
+                Ok(e) => Err(format!("{e:?}")),
+                Err(e) => Err(e.to_string()),
+            })
+            .collect();
+        let fresh = folders(&scan(root, &ScanOptions::default()).unwrap());
+        let denied = "Permission denied (os error 13)".to_string();
+        assert_eq!(got, [Err(denied), Ok(fresh)]);
+    }
 }

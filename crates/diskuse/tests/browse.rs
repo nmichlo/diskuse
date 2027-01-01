@@ -262,6 +262,25 @@ fn shows_older_levels_on_a_wide_screen() {
     assert_screen!("first_view_200_wide", render_in(200, |f| b.draw(f, now())));
 }
 
+/// The wheel over an older level's column does nothing, also right after
+/// `c`, before the next draw.
+#[test]
+fn wheels_over_an_older_level_after_c() {
+    let f = fixture();
+    let mut b = scanned(f.dir.path(), Desktop::None);
+    press(&mut b, &[KeyCode::Down]);
+    press(&mut b, &[KeyCode::Right; 3]);
+    let wide = |b: &mut Browser| render_in(170, |f| b.draw(f, now()));
+    press(&mut b, &[KeyCode::Char('c')]);
+    let after_c = wide(&mut b);
+    press(&mut b, &[KeyCode::Char('c')]);
+    wide(&mut b);
+
+    press(&mut b, &[KeyCode::Char('c')]);
+    b.mouse(mouse(MouseEventKind::ScrollDown, 5, 1), now());
+    assert_eq!(wide(&mut b), after_c);
+}
+
 #[test]
 fn enters_two_levels() {
     let f = fixture();
@@ -549,7 +568,8 @@ fn shows_reclaimable_sizes() {
 /// root/
 ///   rust/Cargo.toml          4096
 ///   rust/target/x           16384   cache: cargo, beside Cargo.toml
-///   node_modules/m          12288   cache: npm
+///   package.json                0
+///   node_modules/m          12288   cache: npm, beside package.json
 ///   target/t                 8192   no label, no Cargo.toml beside it
 ///   __pycache__/p            4096   cache: python
 ///   tagged/CACHEDIR.TAG             cache, from the tag
@@ -579,6 +599,7 @@ fn labels_dirs_by_how_safe_deleting_them_is() {
     let files = [
         ("rust/Cargo.toml", 4096),
         ("rust/target/x", 16384),
+        ("package.json", 0),
         ("node_modules/m", 12288),
         ("target/t", 8192),
         ("__pycache__/p", 4096),
@@ -600,7 +621,7 @@ fn labels_dirs_by_how_safe_deleting_them_is() {
     assert_screen!("labels", render_in(WIDE, |f| b.draw(f, now())));
     press(&mut b, &[KeyCode::Down]);
     assert_screen!("labels_on_a_cache", render_in(WIDE, |f| b.draw(f, now())));
-    press(&mut b, &[KeyCode::End, KeyCode::Up]);
+    press(&mut b, &[KeyCode::End, KeyCode::Up, KeyCode::Up]);
     assert_screen!(
         "labels_on_a_known_folder",
         render_in(WIDE, |f| b.draw(f, now()))
@@ -959,7 +980,9 @@ fn rescans_the_selected_dir_or_all() {
 ///
 /// `space` picks the item at the cursor, marked `*`, and `p` lists the
 /// picks with their sizes now. They are saved, so a later browser has
-/// them, and one deleted since shows as gone.
+/// them, and one deleted since shows as gone. One inside another counts
+/// once in the total: `a/x/f` (4096) goes with `a/x/`, and that with
+/// `a/`, but `ab/` does not.
 #[test]
 fn picks_items_and_lists_them() {
     let dir = tempdir();
@@ -968,9 +991,10 @@ fn picks_items_and_lists_them() {
     file(&root.join("a/f"), 8192);
     file(&root.join("g"), 4096);
     let cache = tempdir();
+    let store = CacheDir::at(cache.path().into());
     let browse = || {
         let env = Env {
-            cache: Some(CacheDir::at(cache.path().into())),
+            cache: Some(store.clone()),
             ..env(Desktop::None)
         };
         let mut b = Browser::new(root, "/picks", env, None, None, false);
@@ -994,6 +1018,17 @@ fn picks_items_and_lists_them() {
     assert_screen!("picks_with_one_gone", draw(&mut b, now()));
     press(&mut b, &[KeyCode::Char(' ')]);
     assert_screen!("picks_after_unpicking", draw(&mut b, now()));
+    drop(b);
+
+    fs::create_dir(root.join("a/x")).unwrap();
+    fs::create_dir(root.join("ab")).unwrap();
+    file(&root.join("a/x/f"), 4096);
+    file(&root.join("ab/f"), 4096);
+    let picks = ["a", "a/x", "a/x/f", "ab"].map(|p| p.as_bytes().to_vec());
+    store.save_picks(root, &picks).unwrap();
+    let mut b = browse();
+    press(&mut b, &[KeyCode::Char('p')]);
+    assert_screen!("picks_inside_picks", draw(&mut b, now()));
 }
 
 /// ```text
@@ -1024,6 +1059,40 @@ fn sorts_by_change_on_c() {
     assert_screen!("sorted_by_size", draw(&mut b, now()));
 }
 
+/// Every screen draws at every size up to 12x6, where little or nothing
+/// of it fits.
+#[test]
+fn draws_every_screen_in_a_tiny_window() {
+    let draw_tiny = |app: &mut App| {
+        for (w, h) in (0..=12).flat_map(|w| (0..=6).map(move |h| (w, h))) {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|frame| app.draw(frame, now())).unwrap();
+        }
+    };
+    let f = fixture();
+    let mut app = enter_volume(&f, 0, FullDiskAccess::Missing);
+    draw_tiny(&mut app);
+    press_app(&mut app, &[KeyCode::Esc]);
+    draw_tiny(&mut app);
+    press_app(&mut app, &[KeyCode::Enter]);
+    finish(&mut app);
+    draw_tiny(&mut app);
+    press_app(
+        &mut app,
+        &[KeyCode::Down, KeyCode::Right, KeyCode::Char(' ')],
+    );
+    draw_tiny(&mut app);
+    // the box about a row, the denied dirs, the largest files, the picks,
+    // and the help, each closed by the key that opens it
+    for key in ['i', 'd', 't', 'p', '?'] {
+        press_app(&mut app, &[KeyCode::Char(key)]);
+        draw_tiny(&mut app);
+        press_app(&mut app, &[KeyCode::Char(key)]);
+    }
+    press_app(&mut app, &[KeyCode::Char('/'), KeyCode::Char('z')]);
+    draw_tiny(&mut app);
+}
+
 /// Below the home dir, the title shows the root from `~`.
 #[test]
 fn titles_a_path_below_home_with_a_tilde() {
@@ -1036,4 +1105,14 @@ fn titles_a_path_below_home_with_a_tilde() {
     let mut app = App::new(Some(path), vec![], env, None, false);
     finish(&mut app);
     assert_screen!("first_view_below_home", draw_app(&mut app));
+}
+
+/// A root path of 115 characters is cut in the middle to half the width,
+/// so the size and what could not be read show beside it.
+#[test]
+fn cuts_a_long_root_path_in_the_title() {
+    let f = fixture();
+    let long = format!("~/{}some-folder", "some-long-folder/".repeat(6));
+    let mut b = scanned_as(f.dir.path(), &long, Desktop::None, false);
+    assert_screen!("first_view_of_a_long_path", draw(&mut b, now()));
 }

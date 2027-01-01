@@ -26,7 +26,7 @@ pub use json::json;
 pub use labels::{Label, Labels, Tier};
 pub use live::{Event, Handler, Live, LiveOptions, Reason, live};
 pub use read::{FolderId, ReadTree};
-pub use report::{Units, largest_first, report};
+pub use report::{Units, largest_first, printable, report};
 pub use scan::{Reader, ScanError, ScanOptions, Stop, scan, scan_live};
 pub use store::{CacheDir, Saved, SavedFile, SavedTree};
 pub use sys::{allocated, exists};

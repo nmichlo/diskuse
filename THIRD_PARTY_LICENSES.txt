@@ -222,7 +222,7 @@ Apache License 2.0
 
 Used by:
 - linux-raw-sys 0.12.1
-- rustix 1.1.5
+- rustix 1.1.7
 
 
                                  Apache License
@@ -1954,7 +1954,7 @@ Used by:
 - pyo3-log 0.13.4
 - rayon-core 1.13.0
 - rayon 1.12.0
-- rustix 1.1.5
+- rustix 1.1.7
 - scopeguard 1.2.0
 - signal-hook-mio 0.2.5
 - signal-hook-registry 1.4.8
@@ -2387,7 +2387,7 @@ Used by:
 - ident_case 1.0.1
 - indoc 2.0.7
 - itoa 1.0.18
-- libc 0.2.189
+- libc 0.2.192
 - litrs 1.0.0
 - proc-macro2 1.0.107
 - pyo3-ffi 0.29.3

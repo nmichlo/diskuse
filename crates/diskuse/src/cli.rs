@@ -4,10 +4,11 @@ use clap::{Args, Parser, Subcommand};
 use diskuse_core::{CacheDir, LARGEST, ReadTree, ScanOptions, Stop, Units, json, report};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use std::ffi::OsString;
+use std::io::{self, ErrorKind, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Parser)]
 #[command(version, about, args_conflicts_with_subcommands = true)]
@@ -130,16 +131,24 @@ impl Output {
         self.reclaimable.on()
     }
 
-    fn print(&self, tree: &impl ReadTree) {
+    fn print(&self, tree: &impl ReadTree) -> io::Result<()> {
         let top = self.top.map(usize::from);
-        match self.json {
-            true => print!(
-                "{}",
-                json(tree, self.reclaimable(), self.depth.unwrap_or(1), top)
-            ),
-            false => print!("{}", report(tree, self.reclaimable(), top, self.si.units())),
-        }
+        let out = match self.json {
+            true => json(tree, self.reclaimable(), self.depth.unwrap_or(1), top),
+            false => report(tree, self.reclaimable(), top, self.si.units()),
+        };
+        io::stdout().lock().write_all(out.as_bytes())
     }
+}
+
+/// The exit code for output that could not be written: for a reader gone,
+/// as `head`, that of `du`, which the signal ends, and no message.
+fn unprinted(e: &io::Error) -> u8 {
+    if e.kind() == ErrorKind::BrokenPipe {
+        return 141;
+    }
+    eprintln!("diskuse: {e}");
+    1
 }
 
 /// Runs the `diskuse` command line with `args`, the program name first, and
@@ -166,7 +175,9 @@ pub fn cli(args: impl IntoIterator<Item = OsString>) -> u8 {
 
 fn browse(path: Option<&Path>, reclaimable: bool, units: Units) -> u8 {
     match (crate::app::browse(path, reclaimable, units), path) {
-        (Ok(()), _) => 0,
+        (Ok(None), _) => 0,
+        // like a shell reports a process the signal ended
+        (Ok(Some(sig)), _) => 128 + sig as u8,
         (Err(e), Some(path)) => {
             eprintln!("diskuse: {}: {e}", path.display());
             1
@@ -187,8 +198,13 @@ fn scan(
 ) -> u8 {
     // the number of the signal that stopped the scan, if one did
     let signal = Arc::new(AtomicUsize::new(0));
+    let again = Arc::new(AtomicBool::new(false));
     for sig in [SIGINT, SIGTERM] {
-        // only fails for signals that cannot be caught
+        // these only fail for signals that cannot be caught.
+        // the second one ends the process, as when a read or a write hangs
+        signal_hook::flag::register_conditional_shutdown(sig, 128 + sig, Arc::clone(&again))
+            .unwrap();
+        signal_hook::flag::register(sig, Arc::clone(&again)).unwrap();
         signal_hook::flag::register_usize(sig, Arc::clone(&signal), sig as usize).unwrap();
     }
     let listed = AtomicUsize::new(0);
@@ -209,11 +225,16 @@ fn scan(
             return 1;
         }
     };
-    output.print(&tree);
-    // the printed result stands even if it cannot be saved
+    // before it is printed, as whoever reads that may be gone. The printed
+    // result stands even if it cannot be saved
     let saved = CacheDir::from_env().and_then(|cache| cache.save(path, &tree, opts.reclaimable));
-    if let Err(e) = saved {
-        eprintln!("diskuse: warning: scan not saved: {e}");
+    match saved {
+        Ok(true) => {}
+        Ok(false) => eprintln!("diskuse: kept the complete scan saved before"),
+        Err(e) => eprintln!("diskuse: warning: scan not saved: {e}"),
+    }
+    if let Err(e) = output.print(&tree) {
+        return unprinted(&e);
     }
     // like a shell reports a process the signal ended
     match signal.load(Ordering::Relaxed) {
@@ -230,8 +251,9 @@ fn show(path: &Path, output: &Output) -> u8 {
             format!("saved scan for {} has no reclaimable sizes", path.display())
         }
         Ok(Some(saved)) => {
-            output.print(&saved.tree);
-            return 0;
+            return output
+                .print(&saved.tree)
+                .map_or_else(|e| unprinted(&e), |()| 0);
         }
         Ok(None) => format!("no saved scan for {}", path.display()),
         Err(e) => format!("cannot read saved scan for {}: {e}", path.display()),

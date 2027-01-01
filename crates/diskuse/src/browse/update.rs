@@ -128,29 +128,29 @@ impl Browser {
         }
     }
 
-    /// Scans all of the root again, showing it as it grows.
+    /// Scans all of the root again, while the tree shown stays.
     fn rescan_all(&mut self) {
-        // first, so the session's changes are counted against the tree
-        // shown
         self.scan();
-        self.view = None;
-        self.files.clear();
-        self.rows.clear();
-        self.current.clear();
     }
 
-    /// Stops a running scan, and saves what it found, so the next run
-    /// finishes it.
+    /// Stops a running scan. Saves the changes followed since the last
+    /// save, else what the scan found.
     pub fn quit(&mut self) -> io::Result<()> {
-        let tree = self.live.take().and_then(Live::stop);
-        match (&self.env.cache, tree) {
-            (Some(cache), Some(tree)) => cache.save(&self.root, &tree, self.reclaimable),
-            _ => Ok(()),
-        }
+        let found = self.live.take().and_then(Live::stop);
+        let Some(cache) = &self.env.cache else {
+            return Ok(());
+        };
+        let tree = match (&self.view, &found) {
+            // also while `S` scans: the tree shown is complete
+            (Some(v), _) if v.status == Status::Done && self.unsaved => &v.tree,
+            (_, Some(tree)) => tree,
+            _ => return Ok(()),
+        };
+        cache.save(&self.root, tree, self.reclaimable).map(|_| ())
     }
 
     /// Catches up with the scan, taking everything it has sent: shows a
-    /// snapshot of it, unless a saved scan is shown, or once it is done,
+    /// snapshot of it, unless an earlier scan is shown, or once it is done,
     /// its tree, and saves that. Then shows the changes on disk since.
     /// Never waits: [`Env::wake`] says when there is more. Returns whether
     /// a scan still runs.
@@ -174,12 +174,12 @@ impl Browser {
                 self.rescanning = None;
                 self.message = Some(format!("cannot scan: {e}"));
             }
-            // a saved scan shows until the scan is done
+            // a saved scan, or the one before, shows until the scan is done
             Ok(Event::Scanning(tree)) => {
                 self.progress = Some((tree.size(FolderId::ROOT), tree.len()));
-                if !matches!(
+                if matches!(
                     self.view.as_ref().map(|v| v.status),
-                    Some(Status::Saved { .. })
+                    None | Some(Status::Scanning)
                 ) {
                     self.show(tree, Status::Scanning);
                 }
@@ -212,6 +212,7 @@ impl Browser {
                 if let (Some(base), Some(old)) = (&mut self.baseline, &self.view) {
                     base.carry(&old.tree, &tree);
                 }
+                self.unsaved = true;
                 if self.rescanning.take().is_some() {
                     self.save(&tree);
                 }
@@ -220,12 +221,15 @@ impl Browser {
             // nothing is scanned again unless asked: the title says so, and
             // the dirs shown are listed again
             Ok(Event::Missed(why, _)) => {
-                let stale = self.stale.get_or_insert_with(|| Stale {
-                    since: now,
-                    moved: false,
+                let moved =
+                    why == Reason::RootMoved || self.stale.as_ref().is_some_and(|s| s.moved);
+                let since = self.stale.as_ref().map_or(now, |s| s.since);
+                // folders listed after an earlier loss are out of date again
+                self.stale = Some(Stale {
+                    since,
+                    moved,
                     listed: HashSet::new(),
                 });
-                stale.moved |= why == Reason::RootMoved;
                 self.refresh();
             }
             // an event the library has since this was written: nothing
@@ -436,10 +440,12 @@ impl Browser {
     }
 
     fn save(&mut self, tree: &Tree) {
-        if let Some(cache) = &self.env.cache
-            && let Err(e) = cache.save(&self.root, tree, self.reclaimable)
-        {
-            self.message = Some(format!("warning: scan not saved: {e}"));
+        let Some(cache) = &self.env.cache else {
+            return;
+        };
+        match cache.save(&self.root, tree, self.reclaimable) {
+            Ok(_) => self.unsaved = false,
+            Err(e) => self.message = Some(format!("warning: scan not saved: {e}")),
         }
     }
 
@@ -498,6 +504,7 @@ impl Browser {
             .as_deref()
             .and_then(|s| self.current.iter().position(|r| name(r) == s))
             .unwrap_or(0);
+        self.ensure_above();
         let mut shown = self.dirs[self.dirs.len().saturating_sub(2)..].to_vec();
         if let Some(&Row {
             item: Item::Dir(k), ..
@@ -530,6 +537,11 @@ impl Browser {
             return;
         }
         self.offset = scroll(self.offset, self.cursor, body.height.into());
+        self.ensure_above();
+    }
+
+    /// Lists the dirs of the older columns, which come and go with the width.
+    fn ensure_above(&mut self) {
         for (col, _) in self.columns() {
             if let Col::Above(level) = col {
                 self.ensure(self.dirs[self.dirs.len() - 1 - level]);

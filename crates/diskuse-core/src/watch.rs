@@ -58,6 +58,13 @@ impl Changes {
     pub fn is_empty(&self) -> bool {
         self.changed.is_empty() && self.rescan.is_empty() && self.dirs.is_empty()
     }
+
+    /// Adds `other`, changes of the same tree.
+    pub fn merge(&mut self, other: Changes) {
+        self.changed.extend(other.changed);
+        self.rescan.extend(other.rescan);
+        self.dirs.extend(other.dirs);
+    }
 }
 
 pub(crate) enum Poll {
@@ -184,10 +191,19 @@ impl Watch {
                 Event::Rescan(path) => {
                     if let Some(path) = self.below(&path) {
                         self.pending.rescan.push(path);
+                    } else if self.above(&path) {
+                        self.pending.rescan.push(Box::default());
                     }
                 }
             }
         }
+    }
+
+    /// Whether the root is inside `path`, in either form.
+    fn above(&self, path: &[u8]) -> bool {
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        let forms = self.firmlinks.forms(path);
+        forms.iter().any(|p| inside(&self.root, p))
     }
 
     /// `path` relative to the root, unless it is outside it or ignored.
@@ -207,7 +223,7 @@ impl Watch {
     }
 }
 
-/// Whether `path` is `dir` or below it.
+/// Whether `path` is `dir` or below it. `""` is `/`.
 fn inside(path: &[u8], dir: &[u8]) -> bool {
     path == dir || (path.strip_prefix(dir)).is_some_and(|rest| rest.starts_with(b"/"))
 }
@@ -448,5 +464,51 @@ impl TreeWatch {
             self.wd = wd;
         }
         self.add(tree, applied.new)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[allow(clippy::disallowed_methods)] // the test makes folders
+mod tests {
+    use super::*;
+    use crate::scan::{ScanOptions, scan_live};
+
+    /// "Scan everything below P again", with P above the root, is the whole
+    /// root; beside it, or in the ignored folder, it is nothing.
+    #[test]
+    fn a_folder_above_the_root_to_scan_again_is_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = std::fs::canonicalize(dir.path()).unwrap();
+        let (root, ignored) = (parent.join("root"), parent.join("root/ignored"));
+        std::fs::create_dir_all(&ignored).unwrap();
+        let tree = scan_live(&root, &ScanOptions::default(), |_| {}).unwrap();
+        let mut watch = Watch::start(&root, &tree, Some(&ignored)).unwrap();
+        let mut rescan = |path: &Path| {
+            watch.add(vec![Event::Rescan(path.as_os_str().as_bytes().into())]);
+            std::mem::take(&mut watch.pending.rescan)
+        };
+        let whole: Vec<Box<[u8]>> = vec![Box::default()];
+        assert_eq!(
+            [
+                rescan(Path::new("/")),
+                rescan(&parent),
+                rescan(&parent.join("")),
+                rescan(&root),
+                rescan(&root.join("a")),
+                rescan(&parent.join("sibling")),
+                rescan(&parent.join("roo")),
+                rescan(&ignored),
+            ],
+            [
+                whole.clone(),
+                whole.clone(),
+                whole.clone(),
+                whole,
+                vec![b"a"[..].into()],
+                vec![],
+                vec![],
+                vec![],
+            ]
+        );
     }
 }

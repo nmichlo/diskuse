@@ -7,10 +7,11 @@ use common::{append, file, fixture, own_bytes};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, renameat, unlinkat};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// Runs `diskuse <cmd> <path> <args>` with its saved scans in `cache`, so
 /// tests never touch the user's cache dir.
@@ -164,6 +165,27 @@ fn json_escapes_names() {
         scan(dir.path(), &["--json"]),
         root(dir.path(), 3 * d, d, "", &kids)
     );
+}
+
+/// A name cannot fake a row, as a dir's or as a file's.
+#[test]
+fn scan_prints_each_name_on_one_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("a\n9 TiB  b");
+    fs::create_dir(&sub).unwrap();
+    file(&sub.join("f\n"), 4096);
+    let root = dir.path().display();
+    let d = own_bytes(dir.path());
+    let (total, a) = (common::kib(4096 + 2 * d), common::kib(4096 + d));
+    let files = match d {
+        0 => String::new(),
+        _ => format!("{:>10}  [files]\n", common::kib(d)),
+    };
+    let expected = format!(
+        "{total:>10}  {root}\n{a:>10}  a\\x0a9 TiB  b/\n{files}\n\
+         largest files:\n   4.0 KiB  {root}/a\\x0a9 TiB  b/f\\x0a\n"
+    );
+    assert_eq!(scan(dir.path(), &["--top", "1"]), expected);
 }
 
 /// ```text
@@ -509,12 +531,104 @@ fn a_stopped_scan_is_marked_and_the_next_one_is_full() {
     }
 }
 
+/// A stopped scan is printed, but the complete one saved before is kept.
+#[test]
+fn a_stopped_scan_never_replaces_a_complete_one() {
+    let f = fixture();
+    let root = f.dir.path();
+    let cache = tempfile::tempdir().unwrap();
+    ok(diskuse(cache.path(), "scan", root, &[]));
+    let out = diskuse(cache.path(), "scan", root, &["--stop-after", "1"]);
+    let kept = "diskuse: kept the complete scan saved before\n";
+    assert_eq!(
+        (String::from_utf8(out.stderr).unwrap(), out.status.code()),
+        (kept.into(), Some(0))
+    );
+    assert_eq!(ok(diskuse(cache.path(), "show", root, &[])), f.expected);
+}
+
+/// A dir of which `--json` prints more than the 64 KiB a pipe holds.
+fn wide() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..500 {
+        fs::create_dir(dir.path().join(format!("{i:0200}"))).unwrap();
+    }
+    dir
+}
+
+/// Starts `diskuse <cmd> <path> --json`, its output and errors in pipes.
+fn spawn(cache: &Path, cmd: &str, path: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_diskuse"))
+        .env("DISKUSE_CACHE_DIR", cache)
+        .arg(cmd)
+        .arg(path)
+        .arg("--json")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// As `diskuse scan | head -c 1`: no error, and the scan is saved.
+#[test]
+fn a_closed_pipe_is_no_error_and_the_scan_is_saved() {
+    let dir = wide();
+    let cache = tempfile::tempdir().unwrap();
+    for cmd in ["scan", "show"] {
+        let mut child = spawn(cache.path(), cmd, dir.path());
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_exact(&mut [0]).unwrap();
+        drop(stdout);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            (String::from_utf8(out.stderr).unwrap(), out.status.code()),
+            (String::new(), Some(141)),
+            "{cmd}"
+        );
+    }
+    let shown = ok(diskuse(cache.path(), "show", dir.path(), &[]));
+    assert_eq!(shown, scan(dir.path(), &[]));
+}
+
 /// The access time of `path`, which listing it moves when older than its
 /// modification time, as after creating entries in it.
 fn accessed(path: &Path) -> (i64, i64) {
     use std::os::unix::fs::MetadataExt;
     let m = fs::metadata(path).unwrap();
     (m.atime(), m.atime_nsec())
+}
+
+/// The first SIGINT only stops the scan, which hangs here writing to a pipe
+/// no one reads; the second ends the process.
+#[test]
+fn a_second_sigint_ends_the_process() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = wide();
+    let cache = tempfile::tempdir().unwrap();
+    let mut child = spawn(cache.path(), "scan", dir.path());
+    let pid = Pid::from_raw(child.id() as i32).unwrap();
+    // the exit code, once there is one or after `wait`
+    let mut code = |wait: Duration| {
+        let start = Instant::now();
+        loop {
+            match child.try_wait().unwrap() {
+                None if start.elapsed() < wait => std::thread::sleep(Duration::from_millis(5)),
+                status => return status.map(|s| s.code()),
+            }
+        }
+    };
+    // saved, so its handlers are set and it only has to write
+    while saved(cache.path()).is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kill_process(pid, Signal::INT).unwrap();
+    let first = code(Duration::from_millis(500));
+    kill_process(pid, Signal::INT).unwrap();
+    let second = code(Duration::from_secs(10));
+    // or it stays if this fails
+    let _ = child.kill();
+    assert_eq!((first, second), (None, Some(Some(130))));
 }
 
 /// SIGTERM stops a running scan, which prints and saves what it found,
@@ -525,7 +639,6 @@ fn accessed(path: &Path) -> (i64, i64) {
 fn sigterm_stops_a_scan() {
     use rustix::process::{Pid, Signal, kill_process};
     use std::os::unix::process::ExitStatusExt;
-    use std::process::Stdio;
 
     let args = ["--json", "--depth", "2"];
     // top dirs, each with 64 subdirs

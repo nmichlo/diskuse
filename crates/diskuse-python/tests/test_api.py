@@ -121,6 +121,7 @@ def test_mounts_has_the_root_filesystem() -> None:
 
 def test_label_says_what_a_folder_is(root: Path) -> None:
     (root / "node_modules").mkdir()
+    (root / "package.json").touch()
     t = diskuse.scan(root)
     modules, a = t.find("node_modules"), t.find("a")
     assert modules is not None and a is not None

@@ -157,6 +157,8 @@ pub struct Browser {
     rescanning: Option<Vec<u8>>,
     /// When the tree shown was scanned, as the dirs not followed stand.
     scanned: SystemTime,
+    /// The tree shown has changes since the last save.
+    unsaved: bool,
     /// Listings by record id, kept until another scan's tree is shown.
     files: HashMap<FolderId, Files>,
     /// Sorted rows by record id, for the view shown.
@@ -315,6 +317,7 @@ impl Browser {
             scanning: false,
             rescanning: None,
             scanned: SystemTime::UNIX_EPOCH,
+            unsaved: false,
             files: HashMap::new(),
             rows: HashMap::new(),
             trail: Vec::new(),

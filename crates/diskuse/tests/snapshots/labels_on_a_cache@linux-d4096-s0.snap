@@ -10,7 +10,7 @@ source: tests/browse.rs
    4.0 KiB   4.5% .venv/
    4.0 KiB   4.5% Downloads/
    4.0 KiB   4.5% venv/
-
+       0 B        package.json
 
 
 
@@ -55,6 +55,8 @@ hjkl move  i info  u units  space pick  p picks  r reveal  s/S rescan  / filter 
  8  10..11  DarkGray
  8  12..17  Green
  8  18..23  BOLD
+ 9   0..11  DarkGray
+ 9  12..17  DarkGray
 18   0..13  Green BOLD
 18  13..16  DarkGray
 18  16..24  Green
