@@ -6,9 +6,11 @@
 //! [`Handler`], and takes [`Live`]'s commands as messages, so no caller
 //! ever waits on a scan or holds a lock.
 //!
-//! Only changes the OS reports are applied ([`crate::watch`]). When it
-//! says it missed some, that is reported ([`Event::Missed`]) and nothing
-//! is scanned: whoever handles the events decides ([`Live::rescan`]).
+//! Only changes the OS reports are applied ([`crate::watch`]). A folder it
+//! names to scan again is scanned again with them. When it says it missed
+//! some anywhere, only a full scan finds them: that is reported
+//! ([`Event::Missed`]), and whoever handles the events decides
+//! ([`Live::rescan`]).
 //! Where the OS keeps no record of a whole tree and its folders cannot
 //! all be watched (Linux), only those given to [`Live::follow`] are
 //! followed.
@@ -17,8 +19,6 @@ use crate::read::FolderId;
 use crate::scan::{ApplyError, Pool, ScanError, ScanOptions, Stop, walk_root};
 use crate::tree::{Progress, Raw, Tree, below};
 use crate::watch::{Changes, DirWatch, Poll, TreeWatch, Watch};
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -38,8 +38,10 @@ pub enum Event {
     /// went, with by how many bytes, by path. Empty if only folders of 0
     /// bytes did.
     Changed(Tree, Vec<(PathBuf, i64)>),
-    /// Changes at or below this path were missed, so the tree may be out
-    /// of date there, until a [`Live::rescan`]. Later changes still come.
+    /// Changes at or below this path, the root, were missed, so the tree
+    /// may be out of date there, until a [`Live::rescan`]. Later changes
+    /// still come. A folder below it that the OS says to scan again is
+    /// scanned, and comes as `Changed`.
     Missed(Reason, PathBuf),
 }
 
@@ -55,7 +57,7 @@ pub enum Reason {
     RootMoved,
     /// macOS did not replay the changes made while scanning within 30 s.
     NoReplay,
-    /// The OS merged the changes below a folder into "scan it again".
+    /// The OS merged the changes below the root into "scan it again".
     MustScan,
 }
 
@@ -449,10 +451,10 @@ impl Worker {
             Poll::Wait => {}
             Poll::Lost(why) => self.missed(why, self.root.clone()),
             Poll::Changes(mut changes) => {
-                // not scanned again by itself: whoever listens decides
-                for path in std::mem::take(&mut changes.rescan) {
-                    let below = Path::new(OsStr::from_bytes(&path));
-                    self.missed(Reason::MustScan, self.root.join(below));
+                // the root itself: only a full scan, which the listener decides on
+                if changes.rescan.iter().any(|p| p.is_empty()) {
+                    changes.rescan.clear();
+                    self.missed(Reason::MustScan, self.root.clone());
                 }
                 if !changes.is_empty() {
                     self.apply(&changes, false);

@@ -827,13 +827,16 @@ impl Tree {
         }
         let mut fresh = Vec::new();
         for path in &changes.rescan {
-            let (d, _) = find(path);
-            if d == 0 {
+            let (d, exact) = find(path);
+            if exact && d == 0 {
                 return None;
             }
             if self.record(d).flags & Record::OTHER_DEVICE == 0 {
                 dirty.insert(d);
-                fresh.push(d);
+                // else what is missing is new in `d`, and scanned whole
+                if exact {
+                    fresh.push(d);
+                }
             }
         }
         Some((dirty, fresh))
@@ -1150,6 +1153,29 @@ mod tests {
             ..Changes::default()
         };
         tree.apply(&changes, &opts, &pool).unwrap();
+        assert_eq!(folders(&tree), folders(&scan(root, &opts).unwrap()));
+    }
+
+    /// The OS says to scan everything below a folder again: one in the tree,
+    /// and one new right below the root, which takes no full scan.
+    #[test]
+    fn a_folder_to_scan_again_takes_no_full_scan() {
+        let opts = ScanOptions::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("old/a/b")).unwrap();
+        let pool = Pool::new(&opts).unwrap();
+        let mut tree = scan(root, &opts).unwrap();
+        fs::create_dir_all(root.join("new/c")).unwrap();
+        for (path, name) in [("old/a/b/f", "old"), ("new/c/f", "new")] {
+            fs::write(root.join(path), vec![7; 8192]).unwrap();
+            let changes = Changes {
+                rescan: vec![name.as_bytes().into()],
+                ..Changes::default()
+            };
+            let applied = tree.apply(&changes, &opts, &pool);
+            assert_eq!(applied.map(|_| ()).map_err(|e| format!("{e:?}")), Ok(()));
+        }
         assert_eq!(folders(&tree), folders(&scan(root, &opts).unwrap()));
     }
 
