@@ -9,6 +9,7 @@
 #![deny(unsafe_code)]
 
 mod access;
+mod chunks;
 mod json;
 mod labels;
 mod live;

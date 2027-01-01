@@ -5,6 +5,11 @@ all-features = true
 
 [advisories]
 # Defaults: known vulnerabilities and unmaintained crates fail the check.
+ignore = [
+    # unmaintained, with no known vulnerability and nothing to move to. Only
+    # the Python module has it, as arrow-array needs it
+    { id = "RUSTSEC-2026-0543", reason = "chrono, through arrow-array" },
+]
 
 [licenses]
 # Permissive licences compatible with `MIT OR Apache-2.0` only. Anything not

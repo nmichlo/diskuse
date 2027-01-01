@@ -7,8 +7,7 @@
 //! tree.
 
 use crate::sys::{self, DirStat, Kind};
-use crate::tree::cache::Derived;
-use crate::tree::{Builder, LargeFile, Links, Progress, Raw, Record, Tree, derive};
+use crate::tree::{Builder, LargeFile, Links, Progress, Raw, Record, Tree};
 use crate::watch::Changes;
 use rayon::ThreadPool;
 use rustix::fd::{AsFd, OwnedFd};
@@ -104,6 +103,46 @@ pub(crate) enum ApplyError {
 /// folder that appeared or went, with its whole size, by path, summed per
 /// path. `None` if nothing did, not even a folder of 0 bytes.
 pub(crate) type Deltas = Option<Vec<(PathBuf, i64)>>;
+
+/// The changes of one [`Tree::apply`], as they are made.
+#[derive(Default)]
+struct Log {
+    changes: Vec<(PathBuf, i64)>,
+    /// A folder removed counted some multiply-linked file.
+    linked: bool,
+}
+
+impl Log {
+    fn add(&mut self, path: PathBuf, by: i64) {
+        self.changes.push((path, by));
+    }
+
+    fn deltas(self) -> Deltas {
+        let mut out = self.changes;
+        if out.is_empty() {
+            return None;
+        }
+        // a dir listed afresh goes and comes back, at one path
+        out.sort();
+        out.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            if same {
+                a.1 += b.1;
+            }
+            same
+        });
+        out.retain(|&(_, d)| d != 0);
+        Some(out)
+    }
+}
+
+/// [`Record::LINKED`] for a folder that counts `claimed`.
+fn linked(claimed: &[(u64, u64)]) -> u16 {
+    match claimed.is_empty() {
+        true => 0,
+        false => Record::LINKED,
+    }
+}
 
 /// What [`Tree::apply`] did.
 #[derive(Debug, Default)]
@@ -445,6 +484,13 @@ impl Walk {
         }
     }
 
+    /// Ends a walk that appended to `tree`.
+    fn finish_into(self, tree: &mut Tree) {
+        let links = self.links.into_inner().unwrap();
+        self.tree
+            .finish_into(tree, links, self.stopped.into_inner());
+    }
+
     fn finish(self, since: u64, stopped: bool) -> Tree {
         let links = self.links.into_inner().unwrap();
         let stopped = stopped || self.stopped.into_inner();
@@ -476,17 +522,27 @@ impl Walk {
                 Ok(fd) => self.list(s, fd, parent, name, child.ino, child.own),
                 // like du: a denied directory still counts its own blocks
                 Err(e) => {
-                    self.deny(parent, name, child.ino, child.own, e);
+                    self.deny(parent, name, child.ino, child.own, e, &[]);
                 }
             }
         }
     }
 
-    fn deny(&self, parent: u32, name: u32, ino: u64, own: Own, e: Errno) -> u32 {
+    /// Pushes a dir that could not be listed, or only in part, and then
+    /// counts `claimed`.
+    fn deny(
+        &self,
+        parent: u32,
+        name: u32,
+        ino: u64,
+        own: Own,
+        e: Errno,
+        claimed: &[(u64, u64)],
+    ) -> u32 {
         let record = Record {
             parent,
             name,
-            flags: Record::DENIED,
+            flags: Record::DENIED | linked(claimed),
             errno: e.raw_os_error() as u16,
             ino: ino as u32,
             own: own.bytes,
@@ -569,12 +625,12 @@ impl Walk {
         let listing = self.read(&fd, own);
         let id = match listing.denied {
             // files listed before the error are counted, so they compete too
-            Some(e) => self.deny(parent, name, ino, listing.own, e),
+            Some(e) => self.deny(parent, name, ino, listing.own, e, &listing.claimed),
             None => {
                 let record = Record {
                     parent,
                     name,
-                    flags: 0,
+                    flags: linked(&listing.claimed),
                     errno: 0,
                     ino: ino as u32,
                     own: listing.own.bytes,
@@ -648,13 +704,7 @@ impl Tree {
                 ..Applied::default()
             });
         }
-        // taken, as the records change: what reads the tree next derives
-        // it again
-        let index = match std::mem::take(&mut self.cache).into_inner() {
-            Some(index) => index,
-            None => derive(self),
-        };
-        let (dirty, fresh) = self.touched(&index, changes).ok_or(ApplyError::FullScan)?;
+        let (dirty, fresh) = self.touched(changes).ok_or(ApplyError::FullScan)?;
         let root_err = |e: Errno| ApplyError::Scan(ScanError::Root(e.into()));
         let root =
             sys::open_root(Path::new(OsStr::from_bytes(self.name_at(0)))).map_err(root_err)?;
@@ -662,18 +712,26 @@ impl Tree {
         let lister = lister(&root, opts).map_err(root_err)?;
         sys::raise_fd_limit();
         sys::keep_placeholders_remote();
+        let n = self.count();
+        let mut log = Log::default();
         // listed afresh: everything below them goes, and comes back as new
         for &d in &fresh {
-            for &k in index.children(d) {
-                self.remove(k);
-            }
+            self.take_out(&self.children_at(d), &mut log);
         }
-        self.prune();
         let dirty: Vec<u32> = dirty.into_iter().filter(|&d| !self.gone(d)).collect();
         // found again by listing them
-        self.links.retain(|_, d| dirty.binary_search(d).is_err());
-        self.largest
-            .retain(|f| dirty.binary_search(&f.dir).is_err());
+        if log.linked
+            || dirty
+                .iter()
+                .any(|&d| self.record(d).flags & Record::LINKED != 0)
+        {
+            self.links.retain(|_, d| dirty.binary_search(d).is_err());
+        }
+        if (self.largest.iter()).any(|f| dirty.binary_search(&f.dir).is_ok()) {
+            Arc::make_mut(&mut self.largest).retain(|f| dirty.binary_search(&f.dir).is_err());
+        }
+        self.prune(log.linked);
+        log.linked = false;
         let mut new = Vec::new();
         // parents first, so a dir gone with its parent is not listed
         for &d in &dirty {
@@ -682,28 +740,40 @@ impl Tree {
                 break;
             }
             if !self.gone(d) {
-                let kids = self.relist(&root, d, index.children(d), opts);
+                let kids = self.relist(&root, d, opts, &mut log);
                 if !kids.is_empty() {
                     new.push((self.names_to(d), d, kids));
                 }
             }
         }
-        self.prune();
+        self.prune(log.linked);
         if !new.is_empty() {
             self.scan_new(&root, new, dev, lister, pool, opts);
         }
-        let n = index.size.len();
-        let deltas = self.deltas(&index);
+        for i in n as u32..self.count() as u32 {
+            if (self.record(i).parent as usize) < n {
+                log.add(self.path_at(i), self.size_at(i) as i64);
+            }
+        }
         let moved = self.compact();
         let new = match &moved {
             Some(id) => id[..n].iter().filter(|&&k| k != u32::MAX).count(),
             None => n,
         };
         Ok(Applied {
-            deltas,
+            deltas: log.deltas(),
             new: new as u32,
             moved,
         })
+    }
+
+    /// Removes `kids`, subfolders of one folder, and everything below them,
+    /// and logs that.
+    fn take_out(&mut self, kids: &[u32], log: &mut Log) {
+        for &k in kids {
+            log.add(self.path_at(k), -(self.size_at(k) as i64));
+        }
+        log.linked |= self.remove(kids);
     }
 
     /// Scans `new`, the subdirectories new in dirs listed again, in one
@@ -734,67 +804,13 @@ impl Tree {
                 s.spawn(move |s| walk.adopt(s, root, &names, d, kids));
             }
         });
-        *self = walk.finish(self.since, self.stopped);
-    }
-
-    /// What [`Tree::apply`] changed, from `index`, derived before it.
-    /// Records past its end are new; removed ones are still in place.
-    fn deltas(&self, index: &Derived) -> Deltas {
-        let n = index.size.len();
-        let gone = |id: u32| self.records[id as usize].flags & Record::REMOVED != 0;
-        let own_before = |id: u32| {
-            let kids = index.children(id).iter();
-            index.size[id as usize] - kids.map(|&k| index.size[k as usize]).sum::<u64>()
-        };
-        // the sizes of the new records, children first
-        let mut size = vec![0u64; self.records.len() - n];
-        for i in (n..self.records.len()).rev() {
-            let r = self.records[i];
-            size[i - n] += r.own;
-            if r.parent as usize >= n {
-                size[r.parent as usize - n] += size[i - n];
-            }
-        }
-        let mut out = Vec::new();
-        for id in 0..n as u32 {
-            let r = self.records[id as usize];
-            if index.flags[id as usize] & Record::REMOVED != 0 {
-                continue;
-            }
-            if gone(id) {
-                if id == 0 || !gone(r.parent) {
-                    out.push((self.path_at(id), -(index.size[id as usize] as i64)));
-                }
-            } else if r.own != own_before(id) {
-                out.push((self.path_at(id), r.own as i64 - own_before(id) as i64));
-            }
-        }
-        for i in n..self.records.len() {
-            let r = self.records[i];
-            if (r.parent as usize) < n {
-                out.push((self.path_at(i as u32), size[i - n] as i64));
-            }
-        }
-        if out.is_empty() {
-            return None;
-        }
-        // a dir listed afresh goes and comes back, at one path
-        out.sort();
-        out.dedup_by(|b, a| {
-            let same = a.0 == b.0;
-            if same {
-                a.1 += b.1;
-            }
-            same
-        });
-        out.retain(|&(_, d)| d != 0);
-        Some(out)
+        walk.finish_into(self);
     }
 
     /// The dirs `changes` touched or named, and those of them to list
     /// afresh, with everything below them. `None` if that is the root: a
     /// full scan.
-    fn touched(&self, index: &Derived, changes: &Changes) -> Option<(BTreeSet<u32>, Vec<u32>)> {
+    fn touched(&self, changes: &Changes) -> Option<(BTreeSet<u32>, Vec<u32>)> {
         // a lookup by name of the children of each dir walked through
         let mut lookups: HashMap<u32, HashMap<&[u8], u32>> = HashMap::new();
         // the deepest dir of `path` in the tree, and whether that is all of
@@ -806,8 +822,8 @@ impl Tree {
             }
             for name in path.split(|&b| b == b'/') {
                 let kids = lookups.entry(d).or_insert_with(|| {
-                    let kids = index.children(d).iter();
-                    kids.map(|&k| (self.name_at(k), k)).collect()
+                    let kids = self.children_at(d).into_iter();
+                    kids.map(|k| (self.name_at(k), k)).collect()
                 });
                 match kids.get(name) {
                     Some(&k) => d = k,
@@ -848,11 +864,9 @@ impl Tree {
 
     /// Lists dir `d` again: its own blocks and files anew, and its
     /// subdirectories gone since removed. Returns the new ones, to scan.
-    /// `kids` were its subdirectories, and `root` is the root's fd.
-    fn relist(&mut self, root: &OwnedFd, d: u32, kids: &[u32], opts: &ScanOptions) -> Vec<Child> {
-        let kids: Vec<u32> = (kids.iter().copied())
-            .filter(|&k| self.record(k).flags & Record::REMOVED == 0)
-            .collect();
+    /// `root` is the root's fd.
+    fn relist(&mut self, root: &OwnedFd, d: u32, opts: &ScanOptions, log: &mut Log) -> Vec<Child> {
+        let kids = self.children_at(d);
         let opened = self
             .open(root, d)
             .and_then(|fd| Ok((sys::dir_stat(fd.as_fd())?, lister(&fd, opts)?, fd)));
@@ -860,13 +874,13 @@ impl Tree {
             Ok(opened) => opened,
             // listing the parent again finds that too
             Err(Errno::NOENT | Errno::NOTDIR) => {
-                self.remove(d);
+                self.take_out(&[d], log);
                 return Vec::new();
             }
             // like a scan: a dir that cannot be opened counts its own blocks
             Err(e) => {
                 let own = self.own_blocks(root, d, opts.reclaimable);
-                self.deny(d, &kids, own, e);
+                self.deny(d, &kids, own, e, &[], log);
                 return Vec::new();
             }
         };
@@ -890,18 +904,21 @@ impl Tree {
             name,
         }));
         if let Some(e) = listing.denied {
-            self.deny(d, &kids, listing.own, e);
+            self.deny(d, &kids, listing.own, e, &listing.claimed, log);
             return Vec::new();
         }
-        let r = &mut self.records[d as usize];
-        (r.flags, r.errno, r.own) = (0, 0, listing.own.bytes);
-        self.set_private(d, listing.own.private);
+        let own = listing.own;
+        let by = self.set(d, linked(&listing.claimed), 0, own.bytes, own.private);
+        if by != 0 {
+            log.add(self.path_at(d), by);
+        }
 
         // the subdirectories before, by name
         let names = Arc::clone(&self.names);
         let mut before: HashMap<&[u8], u32> = (kids.iter())
             .map(|&k| (&names[self.record(k).name as usize][..], k))
             .collect();
+        let mut gone = Vec::new();
         let mut new = Vec::new();
         for kid in listing.kids {
             let other = kid.mount || kid.dev != st.dev;
@@ -912,15 +929,14 @@ impl Tree {
                     if (self.record(k).flags & Record::OTHER_DEVICE != 0) == other
                         && self.record(k).ino == kid.ino as u32 => {}
                 Some(k) => {
-                    self.remove(k);
+                    gone.push(k);
                     new.push(kid);
                 }
                 None => new.push(kid),
             }
         }
-        for k in before.into_values() {
-            self.remove(k);
-        }
+        gone.extend(before.into_values());
+        self.take_out(&gone, log);
         new.retain(|kid| {
             if !kid.mount && kid.dev == st.dev {
                 return true;
@@ -941,15 +957,29 @@ impl Tree {
     }
 
     /// Flags dir `d` [`Record::DENIED`] with `own` bytes, like a scan that
-    /// could not list it, and removes its subdirectories `kids`.
-    fn deny(&mut self, d: u32, kids: &[u32], own: Own, e: Errno) {
-        for &k in kids {
-            self.remove(k);
-        }
+    /// could not list it, or only in part, and then counts `claimed`.
+    /// Removes its subdirectories `kids`.
+    fn deny(
+        &mut self,
+        d: u32,
+        kids: &[u32],
+        own: Own,
+        e: Errno,
+        claimed: &[(u64, u64)],
+        log: &mut Log,
+    ) {
+        self.take_out(kids, log);
         let errno = e.raw_os_error() as u16;
-        let r = &mut self.records[d as usize];
-        (r.flags, r.errno, r.own) = (Record::DENIED, errno, own.bytes);
-        self.set_private(d, own.private);
+        let by = self.set(
+            d,
+            Record::DENIED | linked(claimed),
+            errno,
+            own.bytes,
+            own.private,
+        );
+        if by != 0 {
+            log.add(self.path_at(d), by);
+        }
     }
 
     /// The own blocks of dir `d`, from its parent, or 0 if that cannot be
@@ -1004,9 +1034,11 @@ fn open_path(root: &OwnedFd, names: &[CString]) -> rustix::io::Result<OwnedFd> {
 #[allow(clippy::disallowed_methods)] // the test makes and changes a tree of files
 mod tests {
     use super::*;
+    use crate::tree::{LARGEST, cache::Derived, derive};
     use proptest::prelude::*;
     use proptest::test_runner::TestRunner;
-    use std::fs;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::mpsc;
 
@@ -1014,24 +1046,40 @@ mod tests {
     const CASES: u32 = 256;
 
     /// Every folder by its path below the root, with its total and own
-    /// bytes, sorted: what a tree says, whatever its ids.
-    fn folders(tree: &Tree) -> Vec<(Vec<u8>, u64, u64)> {
+    /// bytes and why it could not be read, sorted: what a tree says,
+    /// whatever its ids.
+    fn folders(tree: &Tree) -> Vec<(Vec<u8>, u64, u64, Option<String>)> {
         let mut out = Vec::new();
         let mut stack = vec![0];
         while let Some(k) = stack.pop() {
-            out.push((crate::tree::below(tree, k), tree.size_at(k), tree.own_at(k)));
-            stack.extend_from_slice(tree.children_at(k));
+            let (size, own) = (tree.size_at(k), tree.own_at(k));
+            out.push((crate::tree::below(tree, k), size, own, tree.error_at(k)));
+            stack.extend(tree.children_at(k));
         }
         out.sort();
         out
     }
 
+    /// The first folder whose kept sums or subfolders are not those
+    /// derived from the records.
+    fn wrong_sums(tree: &Tree) -> Option<u32> {
+        let (kept, right) = (tree.cache.get().unwrap(), derive(tree));
+        let of = |d: &Derived, i: u32| {
+            let at = i as usize;
+            let mut kids = d.children(i);
+            kids.sort_unstable();
+            (d.size[at], d.private.get(at), d.denied[at], kids)
+        };
+        (0..tree.count() as u32).find(|&i| of(kept, i) != of(&right, i))
+    }
+
     /// The dirs below `root`, each relative to it, sorted; the root is "".
+    /// None below one that cannot be read.
     fn dirs(root: &Path) -> Vec<PathBuf> {
         let mut out = vec![PathBuf::new()];
         let mut i = 0;
         while i < out.len() {
-            let mut kids: Vec<PathBuf> = (fs::read_dir(root.join(&out[i])).unwrap())
+            let mut kids: Vec<PathBuf> = (fs::read_dir(root.join(&out[i])).into_iter().flatten())
                 .map(|e| e.unwrap())
                 .filter(|e| e.file_type().unwrap().is_dir())
                 .map(|e| out[i].join(e.file_name()))
@@ -1041,6 +1089,16 @@ mod tests {
             i += 1;
         }
         out
+    }
+
+    /// Makes `dir` and every dir below it readable again.
+    fn allow(dir: &Path) {
+        fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
+        for e in fs::read_dir(dir).unwrap().map(|e| e.unwrap()) {
+            if e.file_type().unwrap().is_dir() {
+                allow(&e.path());
+            }
+        }
     }
 
     /// A change to make on disk, by numbers that pick among what is there.
@@ -1057,6 +1115,11 @@ mod tests {
         Rmdir { dir: u8 },
         /// Moves a dir into another, as `m{name}`.
         Move { dir: u8, to: u8, name: u8 },
+        /// Makes a dir readable, or not, but never the root.
+        Chmod { dir: u8, on: bool },
+        /// Removes a dir like `Rmdir`, and makes another of its name, with
+        /// a file in it.
+        Replace { dir: u8 },
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -1067,13 +1130,19 @@ mod tests {
             (n(), 0..3u8).prop_map(|(dir, name)| Op::Mkdir { dir, name }),
             n().prop_map(|dir| Op::Rmdir { dir }),
             (n(), n(), 0..2u8).prop_map(|(dir, to, name)| Op::Move { dir, to, name }),
+            (n(), any::<bool>()).prop_map(|(dir, on)| Op::Chmod { dir, on }),
+            n().prop_map(|dir| Op::Replace { dir }),
         ]
     }
 
     /// Makes `op` below `root`, and returns the dirs whose listing it
     /// changed, as the OS reports them: relative to the root.
     fn make(root: &Path, op: &Op) -> Vec<PathBuf> {
-        let dirs = dirs(root);
+        let mut dirs = dirs(root);
+        // nothing is made in, or moved out of, a dir that cannot be read
+        if !matches!(op, Op::Chmod { .. } | Op::Rmdir { .. } | Op::Replace { .. }) {
+            dirs.retain(|d| fs::read_dir(root.join(d)).is_ok());
+        }
         let pick = |i: u8| dirs[usize::from(i) % dirs.len()].clone();
         match *op {
             Op::Write { dir, name, blocks } => {
@@ -1111,13 +1180,12 @@ mod tests {
                 let Some(parent) = dir.parent() else {
                     return Vec::new();
                 };
+                allow(&root.join(&dir));
                 // every dir emptied on the way, then the one it was in. An
                 // empty dir has nothing to empty: only its parent changes
                 let holds = |d: &PathBuf| fs::read_dir(root.join(d)).unwrap().next().is_some();
-                let mut touched: Vec<PathBuf> = (dirs.iter())
-                    .filter(|d| d.starts_with(&dir) && holds(d))
-                    .cloned()
-                    .collect();
+                let mut touched = self::dirs(root);
+                touched.retain(|d| d.starts_with(&dir) && holds(d));
                 fs::remove_dir_all(root.join(&dir)).unwrap();
                 touched.push(parent.into());
                 touched
@@ -1134,6 +1202,26 @@ mod tests {
                 }
                 fs::rename(root.join(&dir), root.join(&new)).unwrap();
                 vec![parent.into(), to]
+            }
+            Op::Chmod { dir, on } => {
+                let dir = pick(dir);
+                // root reads any dir
+                if dir.parent().is_none() || rustix::process::geteuid().is_root() {
+                    return Vec::new();
+                }
+                let mode = if on { 0o755 } else { 0o000 };
+                fs::set_permissions(root.join(&dir), Permissions::from_mode(mode)).unwrap();
+                vec![dir]
+            }
+            Op::Replace { dir } => {
+                let mut touched = make(root, &Op::Rmdir { dir });
+                if !touched.is_empty() {
+                    let dir = pick(dir);
+                    fs::create_dir(root.join(&dir)).unwrap();
+                    fs::write(root.join(&dir).join("f0"), vec![7; 4096]).unwrap();
+                    touched.push(dir);
+                }
+                touched
             }
         }
     }
@@ -1158,6 +1246,32 @@ mod tests {
         };
         tree.apply(&changes, &opts, &pool).unwrap();
         assert_eq!(folders(&tree), folders(&scan(root, &opts).unwrap()));
+    }
+
+    /// A folder listed again counts the multiply-linked file it counted
+    /// before, each time.
+    #[test]
+    fn a_hard_link_counts_once_after_its_folder_is_listed_again() {
+        let opts = ScanOptions::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for d in ["a", "b"] {
+            fs::create_dir(root.join(d)).unwrap();
+        }
+        fs::write(root.join("a/f"), vec![7; 8192]).unwrap();
+        fs::hard_link(root.join("a/f"), root.join("b/f")).unwrap();
+        let pool = Pool::new(&opts).unwrap();
+        let mut tree = scan(root, &opts).unwrap();
+        let size = tree.size_at(0);
+        let changes = Changes {
+            changed: vec![b"a/f".as_slice().into(), b"b/f".as_slice().into()],
+            ..Changes::default()
+        };
+        let sizes = [(); 2].map(|()| {
+            tree.apply(&changes, &opts, &pool).unwrap();
+            tree.size_at(0)
+        });
+        assert_eq!(sizes, [size; 2]);
     }
 
     /// The OS says to scan everything below a folder again: one in the tree,
@@ -1241,12 +1355,14 @@ mod tests {
     }
 
     /// After any changes on disk, a tree brought up to date with the dirs
-    /// they touched says what a fresh scan says, and its deltas add up to
-    /// the change of the total.
+    /// they touched says what a fresh scan says, also of the largest files,
+    /// what it keeps is what its records add up to, and its deltas add up
+    /// to the change of the total.
     #[test]
     fn apply_equals_a_fresh_scan() {
         let opts = ScanOptions {
             threads: NonZeroUsize::new(2),
+            reclaimable: true,
             ..ScanOptions::default()
         };
         let pool = Pool::new(&opts).unwrap();
@@ -1261,7 +1377,8 @@ mod tests {
         let result = runner.run(&ops, |batches| {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
-            for d in ["d0/d0", "d1"] {
+            // `d1` can lose several subfolders at once
+            for d in ["d0/d0", "d1", "d1/d0", "d1/d1", "d1/d2"] {
                 fs::create_dir_all(root.join(d)).unwrap();
                 fs::write(root.join(d).join("f0"), vec![7; 8192]).unwrap();
             }
@@ -1274,10 +1391,18 @@ mod tests {
                     ..Changes::default()
                 };
                 let applied = tree.apply(&changes, &opts, &pool).unwrap();
-                prop_assert_eq!(folders(&tree), folders(&scan(root, &opts).unwrap()));
+                let fresh = scan(root, &opts).unwrap();
+                prop_assert_eq!(folders(&tree), folders(&fresh));
+                prop_assert_eq!(wrong_sums(&tree), None);
+                let gone = (0..tree.count() as u32).filter(|&i| tree.gone(i));
+                prop_assert_eq!(tree.removed, gone.count());
+                let largest = |t: &Tree| t.largest_paths(LARGEST);
+                prop_assert_eq!(largest(&tree), largest(&fresh));
                 let deltas: i64 = applied.deltas.iter().flatten().map(|&(_, d)| d).sum();
                 prop_assert_eq!(deltas, tree.size_at(0) as i64 - before);
             }
+            // so the temp dir can be removed
+            allow(root);
             Ok(())
         });
         result.unwrap();

@@ -25,13 +25,17 @@
 //!
 //! [rkyv]: https://rkyv.org
 
+use crate::chunks::Chunks;
 use crate::read::numbering;
 use crate::sys;
 use crate::tree::cache::Derived;
 use crate::tree::{LargeFile, Links, Raw, Record, Tree};
-use rkyv::rancor::Failure;
+use rkyv::rancor::{Failure, Fallible};
+use rkyv::ser::{Allocator, Writer};
 use rkyv::util::AlignedVec;
-use rkyv::with::AsVec;
+use rkyv::vec::{ArchivedVec, VecResolver};
+use rkyv::with::{ArchiveWith, AsVec, SerializeWith};
+use rkyv::{Archive, Place, Serialize};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -303,14 +307,19 @@ impl SavedTree<'_> {
         let n = body.records.len();
         Tree {
             records: (0..n).map(|id| self.record(id as u32)).collect(),
+            removed: (body.records.iter())
+                .filter(|r| r.flags.to_native() & Record::REMOVED != 0)
+                .count(),
             names: Arc::new(names),
-            largest: (self.largest())
-                .map(|(bytes, dir, name)| LargeFile {
-                    bytes,
-                    dir,
-                    name: name.into(),
-                })
-                .collect(),
+            largest: Arc::new(
+                (self.largest())
+                    .map(|(bytes, dir, name)| LargeFile {
+                        bytes,
+                        dir,
+                        name: name.into(),
+                    })
+                    .collect(),
+            ),
             links: Links::new(),
             private: (body.private.iter()).map(|p| p.to_native()).collect(),
             since: 0,
@@ -351,6 +360,10 @@ impl Raw for SavedTree<'_> {
         (self.body.private.get(id as usize)).map_or(0, |p| p.to_native())
     }
 
+    fn has_private(&self) -> bool {
+        !self.body.private.is_empty()
+    }
+
     fn raw_name(&self, name: u32) -> &[u8] {
         let ends = &self.body.ends;
         match name as usize {
@@ -378,7 +391,7 @@ struct Body<'a> {
     #[rkyv(with = AsVec)]
     root: &'a [u8],
     #[rkyv(with = AsVec)]
-    records: &'a [Record],
+    records: &'a Chunks<Record>,
     /// Every name but the root's, back to back.
     names: Vec<u8>,
     /// Where each name ends in `names`, by name id. Id 0 is the root's,
@@ -390,7 +403,28 @@ struct Body<'a> {
     /// [`Raw::own_private`] by record id, empty without reclaimable
     /// sizes.
     #[rkyv(with = AsVec)]
-    private: &'a [u64],
+    private: &'a Chunks<u64>,
+}
+
+/// As a slice of the same elements, but without a copy of them all.
+impl<T: Archive + Copy + Default> ArchiveWith<&Chunks<T>> for AsVec {
+    type Archived = ArchivedVec<T::Archived>;
+    type Resolver = VecResolver;
+
+    fn resolve_with(all: &&Chunks<T>, resolver: VecResolver, out: Place<Self::Archived>) {
+        ArchivedVec::resolve_from_len(all.len(), resolver, out);
+    }
+}
+
+impl<T, S> SerializeWith<&Chunks<T>, S> for AsVec
+where
+    T: Copy + Default + Serialize<S>,
+    S: Fallible + Allocator + Writer + ?Sized,
+{
+    fn serialize_with(all: &&Chunks<T>, serializer: &mut S) -> Result<VecResolver, S::Error> {
+        let each = (0..all.len()).map(|i| &all[i]);
+        ArchivedVec::serialize_from_iter::<T, _, _>(each, serializer)
+    }
 }
 
 /// The canonical root, as the scan follows a symlinked root, and the stem
@@ -433,11 +467,11 @@ fn encode(canonical: &Path, tree: &Tree, reclaimable: bool) -> AlignedVec {
     let largest: usize = (tree.largest.iter()).map(|f| 32 + f.name.len()).sum();
     let len = HEADER_LEN
         + size_of_val(body.root)
-        + size_of_val(body.records)
+        + body.records.len() * size_of::<Record>()
         + size_of_val(&body.names[..])
         + size_of_val(&body.ends[..])
         + largest
-        + size_of_val(body.private)
+        + body.private.len() * size_of::<u64>()
         + 256;
     let mut out = AlignedVec::with_capacity(len);
     out.extend_from_slice(MAGIC);
@@ -491,7 +525,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scan");
         let mut tree = scan(dir.path(), &ScanOptions::default()).unwrap();
-        tree.records[0].flags |= Record::REMOVED;
+        tree.records.at(0).flags |= Record::REMOVED;
         tree.save(&file).unwrap();
         let error = Tree::load(&file).map(|_| ()).map_err(|e| e.kind());
         assert_eq!(error, Err(io::ErrorKind::InvalidData));

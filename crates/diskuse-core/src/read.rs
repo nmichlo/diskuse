@@ -187,8 +187,8 @@ pub trait ReadTree: Raw {
     fn children(&self, id: FolderId) -> impl ExactSizeIterator<Item = FolderId> + '_ {
         // never the root, so the numbering is read once
         let numbering = self.numbering();
-        (Raw::children_at(self, at(self, id)).iter())
-            .map(move |&index| FolderId { index, numbering })
+        (Raw::children_at(self, at(self, id)).into_iter())
+            .map(move |index| FolderId { index, numbering })
     }
 
     /// The folder at `path`: relative to the root, or absolute and below

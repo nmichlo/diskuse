@@ -575,9 +575,7 @@ fn join(job: Job) -> Result<Tree, ScanError> {
 /// so the copy has them too, but not what only updates need.
 fn shared(tree: &Tree) -> Tree {
     tree.size_at(0);
-    let mut copy = tree.clone();
-    copy.links.clear();
-    copy
+    tree.view()
 }
 
 #[cfg(test)]
