@@ -494,37 +494,23 @@ impl Tree {
         bytes
     }
 
-    /// Removes folder `id` and everything below it. Returns whether any
-    /// counted a multiply-linked file.
-    pub(crate) fn remove(&mut self, id: u32) -> bool {
-        if self.gone(id) {
+    /// Removes the folders `ids`, all subfolders of one and none of them
+    /// gone, and everything below them. Returns whether any counted a
+    /// multiply-linked file.
+    pub(crate) fn remove(&mut self, ids: &[u32]) -> bool {
+        let Some(&id) = ids.first() else {
             return false;
-        }
+        };
         self.sums();
-        let at = id as usize;
         let sums = self.cache.get().unwrap();
-        let bytes = sums.size[at] as i64;
-        let private = sums.private.get(at).unwrap_or(0) as i64;
-        let denied = sums.denied[at] + u32::from(self.records[at].flags & Record::DENIED != 0);
-        let parent = self.records[at].parent;
-        if id != 0 {
-            self.carry(parent, -bytes, -private, 0);
-            self.carry_denied(parent, -(denied as i32));
-            // out of its parent's list
-            let sums = self.cache.get_mut().unwrap();
-            let after = sums.next[at];
-            let mut k = sums.first[parent as usize];
-            if k == id {
-                *sums.first.at(parent as usize) = after;
-            } else {
-                while sums.next[k as usize] != id {
-                    k = sums.next[k as usize];
-                }
-                *sums.next.at(k as usize) = after;
-            }
+        let (mut bytes, mut private, mut denied) = (0, 0, 0);
+        for at in ids.iter().map(|&id| id as usize) {
+            bytes += sums.size[at] as i64;
+            private += sums.private.get(at).unwrap_or(0) as i64;
+            denied += sums.denied[at] + u32::from(self.records[at].flags & Record::DENIED != 0);
         }
         let mut linked = false;
-        let mut stack = vec![id];
+        let mut stack = ids.to_vec();
         while let Some(i) = stack.pop() {
             stack.extend(self.children_at(i));
             let at = i as usize;
@@ -538,13 +524,38 @@ impl Tree {
             *sums.size.at(at) = 0;
             *sums.denied.at(at) = 0;
             *sums.first.at(at) = cache::NONE;
-            *sums.next.at(at) = cache::NONE;
             if !sums.private.is_empty() {
                 *sums.private.at(at) = 0;
             }
             self.removed += 1;
         }
+        if id != 0 {
+            let parent = self.records[id as usize].parent;
+            self.carry(parent, -bytes, -private, 0);
+            self.carry_denied(parent, -(denied as i32));
+            self.unlink_removed(parent);
+        }
         linked
+    }
+
+    /// Takes the removed folders out of the list of the subfolders of
+    /// `parent`, in one walk however many they are.
+    fn unlink_removed(&mut self, parent: u32) {
+        let sums = self.cache.get_mut().unwrap();
+        let mut last = None;
+        let mut k = sums.first[parent as usize];
+        while k != cache::NONE {
+            let after = sums.next[k as usize];
+            if self.records[k as usize].flags & Record::REMOVED == 0 {
+                last = Some(k);
+            } else {
+                match last {
+                    None => *sums.first.at(parent as usize) = after,
+                    Some(l) => *sums.next.at(l as usize) = after,
+                }
+            }
+            k = after;
+        }
     }
 
     /// Adds to the denied counts of `from` and every folder above it.

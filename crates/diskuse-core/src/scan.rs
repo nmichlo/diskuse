@@ -716,9 +716,7 @@ impl Tree {
         let mut log = Log::default();
         // listed afresh: everything below them goes, and comes back as new
         for &d in &fresh {
-            for k in self.children_at(d) {
-                self.take_out(k, &mut log);
-            }
+            self.take_out(&self.children_at(d), &mut log);
         }
         let dirty: Vec<u32> = dirty.into_iter().filter(|&d| !self.gone(d)).collect();
         // found again by listing them
@@ -769,12 +767,13 @@ impl Tree {
         })
     }
 
-    /// Removes folder `k` and everything below it, and logs that.
-    fn take_out(&mut self, k: u32, log: &mut Log) {
-        if !self.gone(k) {
+    /// Removes `kids`, subfolders of one folder, and everything below them,
+    /// and logs that.
+    fn take_out(&mut self, kids: &[u32], log: &mut Log) {
+        for &k in kids {
             log.add(self.path_at(k), -(self.size_at(k) as i64));
-            log.linked |= self.remove(k);
         }
+        log.linked |= self.remove(kids);
     }
 
     /// Scans `new`, the subdirectories new in dirs listed again, in one
@@ -875,7 +874,7 @@ impl Tree {
             Ok(opened) => opened,
             // listing the parent again finds that too
             Err(Errno::NOENT | Errno::NOTDIR) => {
-                self.take_out(d, log);
+                self.take_out(&[d], log);
                 return Vec::new();
             }
             // like a scan: a dir that cannot be opened counts its own blocks
@@ -919,6 +918,7 @@ impl Tree {
         let mut before: HashMap<&[u8], u32> = (kids.iter())
             .map(|&k| (&names[self.record(k).name as usize][..], k))
             .collect();
+        let mut gone = Vec::new();
         let mut new = Vec::new();
         for kid in listing.kids {
             let other = kid.mount || kid.dev != st.dev;
@@ -929,15 +929,14 @@ impl Tree {
                     if (self.record(k).flags & Record::OTHER_DEVICE != 0) == other
                         && self.record(k).ino == kid.ino as u32 => {}
                 Some(k) => {
-                    self.take_out(k, log);
+                    gone.push(k);
                     new.push(kid);
                 }
                 None => new.push(kid),
             }
         }
-        for k in before.into_values() {
-            self.take_out(k, log);
-        }
+        gone.extend(before.into_values());
+        self.take_out(&gone, log);
         new.retain(|kid| {
             if !kid.mount && kid.dev == st.dev {
                 return true;
@@ -969,9 +968,7 @@ impl Tree {
         claimed: &[(u64, u64)],
         log: &mut Log,
     ) {
-        for &k in kids {
-            self.take_out(k, log);
-        }
+        self.take_out(kids, log);
         let errno = e.raw_os_error() as u16;
         let by = self.set(
             d,
@@ -1380,7 +1377,8 @@ mod tests {
         let result = runner.run(&ops, |batches| {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
-            for d in ["d0/d0", "d1"] {
+            // `d1` can lose several subfolders at once
+            for d in ["d0/d0", "d1", "d1/d0", "d1/d1", "d1/d2"] {
                 fs::create_dir_all(root.join(d)).unwrap();
                 fs::write(root.join(d).join("f0"), vec![7; 8192]).unwrap();
             }
