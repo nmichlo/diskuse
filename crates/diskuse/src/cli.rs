@@ -4,6 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use diskuse_core::{CacheDir, LARGEST, ReadTree, ScanOptions, Stop, Units, json, report};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use std::ffi::OsString;
+use std::io::{self, ErrorKind, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -130,16 +131,24 @@ impl Output {
         self.reclaimable.on()
     }
 
-    fn print(&self, tree: &impl ReadTree) {
+    fn print(&self, tree: &impl ReadTree) -> io::Result<()> {
         let top = self.top.map(usize::from);
-        match self.json {
-            true => print!(
-                "{}",
-                json(tree, self.reclaimable(), self.depth.unwrap_or(1), top)
-            ),
-            false => print!("{}", report(tree, self.reclaimable(), top, self.si.units())),
-        }
+        let out = match self.json {
+            true => json(tree, self.reclaimable(), self.depth.unwrap_or(1), top),
+            false => report(tree, self.reclaimable(), top, self.si.units()),
+        };
+        io::stdout().lock().write_all(out.as_bytes())
     }
+}
+
+/// The exit code for output that could not be written: for a reader gone,
+/// as `head`, that of `du`, which the signal ends, and no message.
+fn unprinted(e: &io::Error) -> u8 {
+    if e.kind() == ErrorKind::BrokenPipe {
+        return 141;
+    }
+    eprintln!("diskuse: {e}");
+    1
 }
 
 /// Runs the `diskuse` command line with `args`, the program name first, and
@@ -211,13 +220,16 @@ fn scan(
             return 1;
         }
     };
-    output.print(&tree);
-    // the printed result stands even if it cannot be saved
+    // before it is printed, as whoever reads that may be gone. The printed
+    // result stands even if it cannot be saved
     let saved = CacheDir::from_env().and_then(|cache| cache.save(path, &tree, opts.reclaimable));
     match saved {
         Ok(true) => {}
         Ok(false) => eprintln!("diskuse: kept the complete scan saved before"),
         Err(e) => eprintln!("diskuse: warning: scan not saved: {e}"),
+    }
+    if let Err(e) = output.print(&tree) {
+        return unprinted(&e);
     }
     // like a shell reports a process the signal ended
     match signal.load(Ordering::Relaxed) {
@@ -234,8 +246,9 @@ fn show(path: &Path, output: &Output) -> u8 {
             format!("saved scan for {} has no reclaimable sizes", path.display())
         }
         Ok(Some(saved)) => {
-            output.print(&saved.tree);
-            return 0;
+            return output
+                .print(&saved.tree)
+                .map_or_else(|e| unprinted(&e), |()| 0);
         }
         Ok(None) => format!("no saved scan for {}", path.display()),
         Err(e) => format!("cannot read saved scan for {}: {e}", path.display()),

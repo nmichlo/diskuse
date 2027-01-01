@@ -7,10 +7,10 @@ use common::{append, file, fixture, own_bytes};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, renameat, unlinkat};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 
 /// Runs `diskuse <cmd> <path> <args>` with its saved scans in `cache`, so
 /// tests never touch the user's cache dir.
@@ -525,6 +525,49 @@ fn a_stopped_scan_never_replaces_a_complete_one() {
     assert_eq!(ok(diskuse(cache.path(), "show", root, &[])), f.expected);
 }
 
+/// A dir of which `--json` prints more than the 64 KiB a pipe holds.
+fn wide() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..500 {
+        fs::create_dir(dir.path().join(format!("{i:0200}"))).unwrap();
+    }
+    dir
+}
+
+/// Starts `diskuse <cmd> <path> --json`, its output and errors in pipes.
+fn spawn(cache: &Path, cmd: &str, path: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_diskuse"))
+        .env("DISKUSE_CACHE_DIR", cache)
+        .arg(cmd)
+        .arg(path)
+        .arg("--json")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// As `diskuse scan | head -c 1`: no error, and the scan is saved.
+#[test]
+fn a_closed_pipe_is_no_error_and_the_scan_is_saved() {
+    let dir = wide();
+    let cache = tempfile::tempdir().unwrap();
+    for cmd in ["scan", "show"] {
+        let mut child = spawn(cache.path(), cmd, dir.path());
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_exact(&mut [0]).unwrap();
+        drop(stdout);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            (String::from_utf8(out.stderr).unwrap(), out.status.code()),
+            (String::new(), Some(141)),
+            "{cmd}"
+        );
+    }
+    let shown = ok(diskuse(cache.path(), "show", dir.path(), &[]));
+    assert_eq!(shown, scan(dir.path(), &[]));
+}
+
 /// The access time of `path`, which listing it moves when older than its
 /// modification time, as after creating entries in it.
 fn accessed(path: &Path) -> (i64, i64) {
@@ -541,7 +584,6 @@ fn accessed(path: &Path) -> (i64, i64) {
 fn sigterm_stops_a_scan() {
     use rustix::process::{Pid, Signal, kill_process};
     use std::os::unix::process::ExitStatusExt;
-    use std::process::Stdio;
 
     let args = ["--json", "--depth", "2"];
     // top dirs, each with 64 subdirs
