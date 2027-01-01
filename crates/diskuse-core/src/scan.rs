@@ -20,7 +20,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::{fmt, io};
 
@@ -286,7 +286,7 @@ impl Gate {
     fn visited(&self) {
         if self.pending.fetch_sub(1, Relaxed) == 1 {
             // under the lock, so no waiter checks and then misses it
-            let _done = self.done.lock().unwrap();
+            let _done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
             self.wake.notify_all();
         }
     }
@@ -327,6 +327,15 @@ impl Gate {
                 self.wake.notify_all();
             }
         }
+    }
+}
+
+/// Runs its closure when dropped, so also when the code after it panics.
+struct Defer<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
@@ -411,9 +420,12 @@ impl Walk {
             if let Some(range) = self.gate.range {
                 t.spawn(move || self.gate.tune(range));
             }
+            let _done = Defer(|| {
+                let done = self.gate.done.lock();
+                *done.unwrap_or_else(PoisonError::into_inner) = true;
+                self.gate.wake.notify_all();
+            });
             pool.scope(op);
-            *self.gate.done.lock().unwrap() = true;
-            self.gate.wake.notify_all();
         });
     }
 
@@ -453,6 +465,7 @@ impl Walk {
             self.gate.wait();
             return;
         }
+        let _visited = Defer(|| self.gate.visited());
         if self.stop.now() {
             self.stopped.store(true, Relaxed);
         } else {
@@ -467,7 +480,6 @@ impl Walk {
                 }
             }
         }
-        self.gate.visited();
     }
 
     fn deny(&self, parent: u32, name: u32, ino: u64, own: Own, e: Errno) -> u32 {
@@ -988,6 +1000,8 @@ mod tests {
     use proptest::prelude::*;
     use proptest::test_runner::TestRunner;
     use std::fs;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::mpsc;
 
     /// How many sets of changes are tried.
     const CASES: u32 = 256;
@@ -1137,6 +1151,33 @@ mod tests {
         };
         tree.apply(&changes, &opts, &pool).unwrap();
         assert_eq!(folders(&tree), folders(&scan(root, &opts).unwrap()));
+    }
+
+    /// A panic in one scan thread ends the scan: no other waits for ever.
+    #[test]
+    fn a_panic_in_a_scan_thread_ends_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        for k in 0..8 {
+            fs::create_dir(dir.path().join(k.to_string())).unwrap();
+        }
+        let root = dir.path().to_path_buf();
+        let asked = AtomicUsize::new(0);
+        let opts = ScanOptions {
+            stop: Stop::new(move || match asked.fetch_add(1, Relaxed) {
+                2 => panic!("in a scan thread"),
+                _ => false,
+            }),
+            ..ScanOptions::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let scanned = catch_unwind(AssertUnwindSafe(|| scan(&root, &opts).is_ok()));
+            tx.send(scanned.map_err(|e| e.downcast_ref::<&str>().map(|s| s.to_string())))
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Err(Some("in a scan thread".into())))
+        );
     }
 
     /// After any changes on disk, a tree brought up to date with the dirs
