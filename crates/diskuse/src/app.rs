@@ -17,7 +17,7 @@ use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+use signal_hook::consts::{SIGINT, SIGQUIT, SIGTERM};
 use std::ffi::OsString;
 use std::io;
 use std::ops::ControlFlow;
@@ -150,8 +150,9 @@ fn run(
     tx: mpsc::Sender<Msg>,
     msgs: mpsc::Receiver<Msg>,
 ) -> io::Result<Option<i32>> {
-    // a signal quits like `q`, so the terminal is given back
-    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT, SIGQUIT])?;
+    // a signal quits like `q`, so the terminal is given back. Not SIGHUP:
+    // the terminal is gone then
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGQUIT])?;
     let quit = tx.clone();
     thread::spawn(move || {
         for sig in signals.forever() {
@@ -279,8 +280,8 @@ impl App {
         }
     }
 
-    /// Stops the scans still running, and saves what they found, so the
-    /// next run finishes them.
+    /// Stops the scans still running, and saves what they found, or the
+    /// changes followed: see [`Browser::quit`].
     pub fn quit(&mut self) -> io::Result<()> {
         let shown = match &mut self.screen {
             Screen::Browse(b) => b.quit(),
