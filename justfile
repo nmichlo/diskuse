@@ -49,3 +49,9 @@ demo:
     cargo build --release
     demo/home.sh
     PATH="$PWD/target/release:$PATH" vhs demo/demo.tape
+
+# breaks the code changed since main, one place at a time, and lists what no
+# test noticed. needs cargo-mutants. slow: minutes for each file
+mutants *ARGS:
+    git diff origin/main... > target/changes.diff
+    cargo mutants --in-diff target/changes.diff --package diskuse-core --package diskuse -j 2 {{ARGS}}

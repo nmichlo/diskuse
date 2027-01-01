@@ -8,6 +8,8 @@ use common::folders;
 use diskuse_core::{LARGEST, ReadTree, ScanOptions, Tree, scan};
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::Barrier;
+use std::thread;
 
 /// ```text
 /// root/
@@ -45,4 +47,25 @@ fn a_saved_scan_loads_as_it_was() {
     std::fs::write(&file, b"not a scan").unwrap();
     let error = Tree::load(&file).map(|_| ()).map_err(|e| e.kind());
     assert_eq!(error, Err(ErrorKind::InvalidData));
+}
+
+/// Two threads that save one file at once: both do.
+#[test]
+fn two_threads_save_the_same_file() {
+    let dir = common::tempdir();
+    let tree = scan(dir.path(), &ScanOptions::default()).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("scan");
+    for round in 0..50 {
+        let both = Barrier::new(2);
+        let save = || {
+            both.wait();
+            tree.save(&file).map_err(|e| e.to_string())
+        };
+        let saved = thread::scope(|s| {
+            let other = s.spawn(save);
+            [save(), other.join().unwrap()]
+        });
+        assert_eq!(saved, [Ok(()), Ok(())], "round {round}");
+    }
 }

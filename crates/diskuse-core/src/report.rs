@@ -147,7 +147,8 @@ impl Units {
         }
         let mut v = n as f64 / base as f64;
         let mut unit = 0;
-        while v >= base as f64 && unit < units.len() - 1 {
+        // what would round up to `base` is 1.0 of the next unit
+        while v >= base as f64 - 0.05 && unit < units.len() - 1 {
             v /= base as f64;
             unit += 1;
         }
@@ -178,5 +179,13 @@ mod tests {
             printable(&[name, b"\xff."].concat()),
             "plain \u{e9}\\x1b]0;title\\x07\\x0arow\\x7f\\u{9b}2J\\u{202e}cod.exe\u{fffd}."
         );
+    }
+
+    /// A size that rounds up to 1024 (1000) of a unit prints in the next.
+    #[test]
+    fn sizes_never_print_1024_of_a_unit() {
+        let binary = [(1 << 30) - 4096, 1000 << 20].map(|n| Units::Binary.format(n));
+        assert_eq!(binary, ["1.0 GiB", "1000.0 MiB"]);
+        assert_eq!(Units::Decimal.format(999_999_488), "1.0 GB");
     }
 }

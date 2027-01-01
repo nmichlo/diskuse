@@ -37,6 +37,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
@@ -179,8 +180,11 @@ impl CacheDir {
 /// beside it renamed over it: readers see the old file or the new one,
 /// never half of one.
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // so two threads can save at once
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
+    tmp.push(format!(".{}.{n}.tmp", std::process::id()));
     // the store may write and rename the files it is asked to save
     #[allow(clippy::disallowed_methods)]
     let saved = OpenOptions::new()
@@ -449,8 +453,8 @@ fn encode(canonical: &Path, tree: &Tree, reclaimable: bool) -> AlignedVec {
     out
 }
 
-/// Whether every id in `body` is in bounds, and parents come before their
-/// children, as [`Tree`] needs.
+/// Whether every id in `body` is in bounds, parents come before their
+/// children, and the root is not removed, as [`Tree`] needs.
 fn valid(body: &ArchivedBody<'_>) -> bool {
     let (records, ends) = (&body.records, &body.ends);
     let Some((first, rest)) = records.split_first() else {
@@ -459,6 +463,7 @@ fn valid(body: &ArchivedBody<'_>) -> bool {
     let below = |id: u32, len: usize| (id as usize) < len;
     first.parent.to_native() == Record::NO_PARENT
         && first.name == 0
+        && first.flags & Record::REMOVED == 0
         && rest.iter().enumerate().all(|(i, r)| {
             // a parent always comes before its children
             (r.parent.to_native() as usize) <= i
@@ -472,4 +477,23 @@ fn valid(body: &ArchivedBody<'_>) -> bool {
             .is_some_and(|&e| e.to_native() as usize == body.names.len())
         && (body.largest.iter()).all(|f| below(f.dir.to_native(), records.len()))
         && (body.private.is_empty() || body.private.len() == records.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::{ScanOptions, scan};
+
+    /// A file whose root is flagged removed, which no scan saves, is no
+    /// saved scan, rather than a tree without a root.
+    #[test]
+    fn a_saved_scan_with_its_root_removed_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scan");
+        let mut tree = scan(dir.path(), &ScanOptions::default()).unwrap();
+        tree.records[0].flags |= Record::REMOVED;
+        tree.save(&file).unwrap();
+        let error = Tree::load(&file).map(|_| ()).map_err(|e| e.kind());
+        assert_eq!(error, Err(io::ErrorKind::InvalidData));
+    }
 }
