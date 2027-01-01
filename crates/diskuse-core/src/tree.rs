@@ -10,6 +10,7 @@
 //! of the later ones that number their folders alike; one that does not
 //! refuses it, and [`ReadTree::find`] finds the folder by path.
 
+use crate::chunks::Chunks;
 use crate::read::numbering;
 use crate::sys;
 use hashbrown::HashTable;
@@ -26,14 +27,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const LARGEST: usize = 1000;
 
 /// One directory.
-#[derive(Clone, Copy, Debug, rkyv::Archive, rkyv::Serialize)]
+#[derive(Clone, Copy, Debug, Default, rkyv::Archive, rkyv::Serialize)]
 pub struct Record {
     /// Index of the parent record, [`Record::NO_PARENT`] for the root.
     pub parent: u32,
     /// Id for [`Raw::raw_name`].
     pub name: u32,
-    /// [`Record::DENIED`], [`Record::OTHER_DEVICE`] and [`Record::REMOVED`]
-    /// bits.
+    /// [`Record::DENIED`], [`Record::OTHER_DEVICE`], [`Record::REMOVED`] and
+    /// [`Record::LINKED`] bits.
     pub flags: u16,
     /// The errno of a [`Record::DENIED`] directory, else 0.
     pub errno: u16,
@@ -58,28 +59,42 @@ impl Record {
     /// Gone since the scan, like everything below it. Its `own` is 0, and
     /// [`ReadTree::children`] leaves it out. No other bit is set.
     pub const REMOVED: u16 = 1 << 3;
+    /// Counts some multiply-linked file, so has entries in [`Links`].
+    pub const LINKED: u16 = 1 << 4;
 }
 
 /// What [`ReadTree`]'s per-folder methods read, computed from the records
 /// on first use.
 pub(crate) mod cache {
-    #[derive(Clone, Debug)]
+    use crate::chunks::Chunks;
+
+    /// No folder, in `first` and `next`.
+    pub const NONE: u32 = u32::MAX;
+
+    /// Kept right by every change to the tree, each walking up from the
+    /// folder changed. Computed again only after [`super::Tree::compact`].
+    #[derive(Clone, Debug, Default)]
     pub struct Derived {
         /// `own` of each record plus that of all its descendants.
-        pub size: Vec<u64>,
-        /// The same sum of [`super::Raw::own_private`].
-        pub private: Vec<u64>,
-        /// Each record's flags plus [`super::Record::PARTIAL`].
-        pub flags: Vec<u16>,
-        /// The children of record `id` are `kids[start[id]..start[id + 1]]`.
-        pub start: Vec<u32>,
-        pub kids: Vec<u32>,
+        pub size: Chunks<u64>,
+        /// The same sum of [`super::Raw::own_private`], empty without it.
+        pub private: Chunks<u64>,
+        /// How many folders below each are [`super::Record::DENIED`].
+        pub denied: Chunks<u32>,
+        /// The first subfolder of each, and the next one in its parent.
+        pub first: Chunks<u32>,
+        pub next: Chunks<u32>,
     }
 
     impl Derived {
-        pub fn children(&self, id: u32) -> &[u32] {
-            let id = id as usize;
-            &self.kids[self.start[id] as usize..self.start[id + 1] as usize]
+        pub fn children(&self, id: u32) -> Vec<u32> {
+            let mut kids = Vec::new();
+            let mut k = self.first[id as usize];
+            while k != NONE {
+                kids.push(k);
+                k = self.next[k as usize];
+            }
+            kids
         }
     }
 }
@@ -117,22 +132,25 @@ pub(crate) type Links = HashMap<(u64, u64), u32>;
 
 #[derive(Clone, Debug)]
 pub struct Tree {
-    pub(crate) records: Vec<Record>,
+    pub(crate) records: Chunks<Record>,
+    /// How many of them are [`Record::REMOVED`].
+    pub(crate) removed: usize,
     /// Name id 0 is the root's, never shared with a directory.
     pub(crate) names: Names,
     /// In no particular order.
-    pub(crate) largest: Vec<LargeFile>,
+    pub(crate) largest: Arc<Vec<LargeFile>>,
     pub(crate) links: Links,
     /// [`Raw::own_private`] by record id, empty unless scanned with
     /// reclaimable sizes, so other scans' records are 8 B smaller.
-    pub(crate) private: Vec<u64>,
+    pub(crate) private: Chunks<u64>,
     /// The id of the OS's latest change when the scan started, so a live
     /// watch from it sees the changes made while the scan ran. 0 where the
     /// OS keeps no record of changes, and in a saved scan.
     pub(crate) since: u64,
     /// The scan was stopped before it listed every dir.
     pub(crate) stopped: bool,
-    /// Reset by every change to the records.
+    /// Kept right by every change to the records, and reset when they are
+    /// numbered again.
     pub(crate) cache: OnceLock<Derived>,
     /// Which [`FolderId`]s are of this tree: see [`numbering`].
     pub(crate) numbering: u32,
@@ -157,6 +175,9 @@ pub trait Raw {
     /// so freed by deleting. 0 unless scanned with reclaimable sizes on
     /// macOS.
     fn own_private(&self, id: u32) -> u64;
+
+    /// Whether it was scanned with reclaimable sizes.
+    fn has_private(&self) -> bool;
 
     /// The name with id `name` ([`Record::name`]). Name 0 is the root's,
     /// the scanned path as given.
@@ -198,7 +219,7 @@ pub trait Raw {
     /// Of [`ReadTree::size`], the bytes deleting the folder frees: see
     /// [`Raw::own_private`].
     fn reclaimable_at(&self, id: u32) -> u64 {
-        derived(self).private[id as usize]
+        derived(self).private.get(id as usize).unwrap_or(0)
     }
 
     /// Why folder `id` could not be read (`EACCES`, `EPERM`, `errno N`).
@@ -213,7 +234,7 @@ pub trait Raw {
     /// Something below folder `id` could not be read, so its size is a
     /// lower bound.
     fn partial_at(&self, id: u32) -> bool {
-        derived(self).flags[id as usize] & Record::PARTIAL != 0
+        derived(self).denied[id as usize] > 0
     }
 
     /// Folder `id` is a mount point, not scanned into (`du -x`).
@@ -223,7 +244,7 @@ pub trait Raw {
 
     /// The subfolders of `id`, in no particular order, leaving out
     /// [`Record::REMOVED`] ones.
-    fn children_at(&self, id: u32) -> &[u32] {
+    fn children_at(&self, id: u32) -> Vec<u32> {
         derived(self).children(id)
     }
 
@@ -242,7 +263,7 @@ pub trait Raw {
                 Component::Normal(name) => name.as_bytes(),
                 _ => return None,
             };
-            id = *(self.children_at(id).iter()).find(|&&k| self.name_at(k) == name)?;
+            id = (self.children_at(id).into_iter()).find(|&k| self.name_at(k) == name)?;
         }
         Some(id)
     }
@@ -319,53 +340,34 @@ fn derived<T: Raw + ?Sized>(tree: &T) -> &Derived {
     tree.cache().get_or_init(|| derive(tree))
 }
 
-/// One backwards pass for the sums, as children come after parents, and
-/// two forward ones for the children of each record.
+/// One backwards pass, as children come after parents.
 pub(crate) fn derive(tree: &(impl Raw + ?Sized)) -> Derived {
     let n = tree.count();
-    let (mut size, mut private, mut flags) = (vec![0; n], vec![0; n], vec![0; n]);
+    let mut sums = Derived {
+        size: Chunks::zeroed(n),
+        private: Chunks::zeroed(if tree.has_private() { n } else { 0 }),
+        denied: Chunks::zeroed(n),
+        first: Chunks::build(n, |_| cache::NONE),
+        next: Chunks::build(n, |_| cache::NONE),
+    };
     for i in (0..n).rev() {
         let r = tree.record(i as u32);
-        size[i] += r.own;
-        private[i] += tree.own_private(i as u32);
-        flags[i] |= r.flags;
-        if i > 0 {
+        *sums.size.at(i) += r.own;
+        if !sums.private.is_empty() {
+            *sums.private.at(i) += tree.own_private(i as u32);
+        }
+        if i > 0 && r.flags & Record::REMOVED == 0 {
             let p = r.parent as usize;
-            size[p] += size[i];
-            private[p] += private[i];
-            if flags[i] & (Record::DENIED | Record::PARTIAL) != 0 {
-                flags[p] |= Record::PARTIAL;
+            *sums.size.at(p) += sums.size[i];
+            if !sums.private.is_empty() {
+                *sums.private.at(p) += sums.private[i];
             }
+            *sums.denied.at(p) += sums.denied[i] + u32::from(r.flags & Record::DENIED != 0);
+            *sums.next.at(i) = sums.first[p];
+            *sums.first.at(p) = i as u32;
         }
     }
-    let there = |r: &Record| r.flags & Record::REMOVED == 0;
-    let mut start = vec![0u32; n + 1];
-    for i in 1..n {
-        let r = tree.record(i as u32);
-        if there(&r) {
-            start[r.parent as usize + 1] += 1;
-        }
-    }
-    for i in 1..=n {
-        start[i] += start[i - 1];
-    }
-    let mut next = start.clone();
-    let mut kids = vec![0u32; start[n] as usize];
-    for i in 1..n {
-        let r = tree.record(i as u32);
-        if there(&r) {
-            let slot = &mut next[r.parent as usize];
-            kids[*slot as usize] = i as u32;
-            *slot += 1;
-        }
-    }
-    Derived {
-        size,
-        private,
-        flags,
-        start,
-        kids,
-    }
+    sums
 }
 
 impl Raw for Tree {
@@ -386,7 +388,11 @@ impl Raw for Tree {
     }
 
     fn own_private(&self, id: u32) -> u64 {
-        self.private.get(id as usize).copied().unwrap_or(0)
+        self.private.get(id as usize).unwrap_or(0)
+    }
+
+    fn has_private(&self) -> bool {
+        !self.private.is_empty()
     }
 
     fn raw_name(&self, name: u32) -> &[u8] {
@@ -403,61 +409,195 @@ impl Raw for Tree {
 }
 
 impl Tree {
-    /// Whether `id` or a dir above it is [`Record::REMOVED`].
+    /// Whether `id` is [`Record::REMOVED`], as everything below a removed
+    /// one is.
     pub(crate) fn gone(&self, id: u32) -> bool {
+        self.records[id as usize].flags & Record::REMOVED != 0
+    }
+
+    /// A copy for an event, sharing all but the links, which only updates
+    /// need.
+    pub(crate) fn view(&self) -> Self {
+        Self {
+            records: self.records.clone(),
+            removed: self.removed,
+            names: Arc::clone(&self.names),
+            largest: Arc::clone(&self.largest),
+            links: Links::new(),
+            private: self.private.clone(),
+            since: self.since,
+            stopped: self.stopped,
+            cache: self.cache.clone(),
+            numbering: self.numbering,
+        }
+    }
+
+    /// What every change keeps right, computed now if it was not yet.
+    fn sums(&mut self) -> &mut Derived {
+        derived(self);
+        self.cache.get_mut().unwrap()
+    }
+
+    /// Adds to the sums of `id` and every folder above it, and to the
+    /// denied counts of those above it.
+    fn carry(&mut self, id: u32, bytes: i64, private: i64, denied: i32) {
+        let Self { records, cache, .. } = self;
+        let sums = cache.get_mut().unwrap();
         let mut i = id;
         loop {
-            let r = &self.records[i as usize];
-            if r.flags & Record::REMOVED != 0 {
-                return true;
+            let at = i as usize;
+            if bytes != 0 {
+                let s = sums.size.at(at);
+                *s = s.wrapping_add_signed(bytes);
+            }
+            if private != 0 {
+                let s = sums.private.at(at);
+                *s = s.wrapping_add_signed(private);
+            }
+            if denied != 0 && i != id {
+                let s = sums.denied.at(at);
+                *s = s.wrapping_add_signed(denied);
             }
             if i == 0 {
-                return false;
+                return;
             }
-            i = r.parent;
+            i = records[at].parent;
         }
     }
 
-    /// Flags `id` [`Record::REMOVED`]. [`Tree::prune`] removes what is
-    /// below it.
-    pub(crate) fn remove(&mut self, id: u32) {
-        self.records[id as usize] = Record {
-            flags: Record::REMOVED,
-            errno: 0,
-            own: 0,
-            ..self.records[id as usize]
-        };
-        self.set_private(id, 0);
+    /// Changes what folder `id` itself is, and the sums above it. Returns
+    /// by how much its own bytes changed.
+    pub(crate) fn set(&mut self, id: u32, flags: u16, errno: u16, own: u64, private: u64) -> i64 {
+        self.sums();
+        let at = id as usize;
+        let was = self.records[at];
+        let bytes = own as i64 - was.own as i64;
+        let before = self.own_private(id);
+        let is_denied = |f: u16| i32::from(f & Record::DENIED != 0);
+        if (was.flags, was.errno, was.own) != (flags, errno, own) {
+            *self.records.at(at) = Record {
+                flags,
+                errno,
+                own,
+                ..was
+            };
+        }
+        let private = if self.private.is_empty() { 0 } else { private };
+        if private != before {
+            *self.private.at(at) = private;
+        }
+        let denied = is_denied(flags) - is_denied(was.flags);
+        let private = private as i64 - before as i64;
+        if bytes != 0 || private != 0 || denied != 0 {
+            self.carry(id, bytes, private, denied);
+        }
+        bytes
     }
 
-    /// Sets [`Raw::own_private`] of record `id`, if the tree has
-    /// reclaimable sizes.
-    pub(crate) fn set_private(&mut self, id: u32, bytes: u64) {
-        if let Some(p) = self.private.get_mut(id as usize) {
-            *p = bytes;
+    /// Removes folder `id` and everything below it. Returns whether any
+    /// counted a multiply-linked file.
+    pub(crate) fn remove(&mut self, id: u32) -> bool {
+        if self.gone(id) {
+            return false;
+        }
+        self.sums();
+        let at = id as usize;
+        let sums = self.cache.get().unwrap();
+        let bytes = sums.size[at] as i64;
+        let private = sums.private.get(at).unwrap_or(0) as i64;
+        let denied = sums.denied[at] + u32::from(self.records[at].flags & Record::DENIED != 0);
+        let parent = self.records[at].parent;
+        if id != 0 {
+            self.carry(parent, -bytes, -private, 0);
+            self.carry_denied(parent, -(denied as i32));
+            // out of its parent's list
+            let sums = self.cache.get_mut().unwrap();
+            let after = sums.next[at];
+            let mut k = sums.first[parent as usize];
+            if k == id {
+                *sums.first.at(parent as usize) = after;
+            } else {
+                while sums.next[k as usize] != id {
+                    k = sums.next[k as usize];
+                }
+                *sums.next.at(k as usize) = after;
+            }
+        }
+        let mut linked = false;
+        let mut stack = vec![id];
+        while let Some(i) = stack.pop() {
+            stack.extend(self.children_at(i));
+            let at = i as usize;
+            linked |= self.records[at].flags & Record::LINKED != 0;
+            let r = self.records.at(at);
+            (r.flags, r.errno, r.own) = (Record::REMOVED, 0, 0);
+            if !self.private.is_empty() {
+                *self.private.at(at) = 0;
+            }
+            let sums = self.cache.get_mut().unwrap();
+            *sums.size.at(at) = 0;
+            *sums.denied.at(at) = 0;
+            *sums.first.at(at) = cache::NONE;
+            *sums.next.at(at) = cache::NONE;
+            if !sums.private.is_empty() {
+                *sums.private.at(at) = 0;
+            }
+            self.removed += 1;
+        }
+        linked
+    }
+
+    /// Adds to the denied counts of `from` and every folder above it.
+    fn carry_denied(&mut self, from: u32, denied: i32) {
+        if denied == 0 {
+            return;
+        }
+        let Self { records, cache, .. } = self;
+        let sums = cache.get_mut().unwrap();
+        let mut i = from;
+        loop {
+            let s = sums.denied.at(i as usize);
+            *s = s.wrapping_add_signed(denied);
+            if i == 0 {
+                return;
+            }
+            i = records[i as usize].parent;
         }
     }
 
-    /// Appends `record`, of `private` reclaimable bytes.
+    /// Appends `record`, of `private` reclaimable bytes, in its parent's
+    /// children and the sums above it.
     pub(crate) fn push(&mut self, record: Record, private: u64) {
+        let id = self.records.len() as u32;
+        self.sums();
+        let mine = if self.private.is_empty() { 0 } else { private };
         if !self.private.is_empty() {
             self.private.push(private);
         }
         self.records.push(record);
+        let parent = record.parent as usize;
+        let sums = self.cache.get_mut().unwrap();
+        sums.size.push(0);
+        if !self.private.is_empty() {
+            sums.private.push(0);
+        }
+        sums.denied.push(0);
+        sums.first.push(cache::NONE);
+        sums.next.push(sums.first[parent]);
+        *sums.first.at(parent) = id;
+        let denied = i32::from(record.flags & Record::DENIED != 0);
+        self.carry(id, record.own as i64, mine as i64, denied);
     }
 
-    /// Removes every record below a removed one, and the links and largest
-    /// files of removed records. One forward pass, as parents come first.
-    pub(crate) fn prune(&mut self) {
-        for i in 1..self.records.len() {
-            let parent = self.records[i].parent as usize;
-            if self.records[parent].flags & Record::REMOVED != 0 {
-                self.remove(i as u32);
-            }
-        }
+    /// Drops the links and largest files of removed records.
+    pub(crate) fn prune(&mut self, linked: bool) {
         let removed = |id: u32| self.records[id as usize].flags & Record::REMOVED != 0;
-        self.links.retain(|_, &mut dir| !removed(dir));
-        self.largest.retain(|f| !removed(f.dir));
+        if linked {
+            self.links.retain(|_, &mut dir| !removed(dir));
+        }
+        if self.largest.iter().any(|f| removed(f.dir)) {
+            Arc::make_mut(&mut self.largest).retain(|f| !removed(f.dir));
+        }
     }
 
     /// Once removed records are half the tree, drops them and the names
@@ -466,7 +606,7 @@ impl Tree {
     /// old id's new one, `u32::MAX` for those dropped, if it did.
     pub(crate) fn compact(&mut self) -> Option<Vec<u32>> {
         let removed = |r: &Record| r.flags & Record::REMOVED != 0;
-        if self.records.iter().filter(|r| removed(r)).count() * 2 <= self.records.len() {
+        if self.removed * 2 <= self.records.len() {
             return None;
         }
         let mut id = vec![u32::MAX; self.records.len()];
@@ -474,8 +614,8 @@ impl Tree {
         let names = boxcar::Vec::new();
         names.push(self.names[0].clone());
         name[0] = 0;
-        let mut records = Vec::new();
-        let mut private = Vec::new();
+        let mut records = Chunks::default();
+        let mut private = Chunks::default();
         for (i, r) in self.records.iter().enumerate() {
             if removed(r) {
                 continue;
@@ -493,17 +633,18 @@ impl Tree {
                 name: *n,
                 ..*r
             });
-            if let Some(&p) = self.private.get(i) {
+            if let Some(p) = self.private.get(i) {
                 private.push(p);
             }
         }
-        for f in &mut self.largest {
+        for f in Arc::make_mut(&mut self.largest) {
             f.dir = id[f.dir as usize];
         }
         for d in self.links.values_mut() {
             *d = id[*d as usize];
         }
         (self.records, self.private, self.names) = (records, private, Arc::new(names));
+        self.removed = 0;
         self.cache = OnceLock::new();
         // the ids before name other folders now
         self.numbering = numbering();
@@ -518,24 +659,25 @@ impl Tree {
 
     /// Adds `files` to the largest files, keeping the [`LARGEST`] largest.
     pub(crate) fn offer(&mut self, files: impl IntoIterator<Item = LargeFile>) {
-        self.largest.extend(files);
-        if self.largest.len() > LARGEST {
-            self.largest
-                .select_nth_unstable_by(LARGEST, |a, b| b.cmp(a));
-            self.largest.truncate(LARGEST);
+        let mut files = files.into_iter().peekable();
+        if files.peek().is_none() {
+            return;
+        }
+        let largest = Arc::make_mut(&mut self.largest);
+        largest.extend(files);
+        if largest.len() > LARGEST {
+            largest.select_nth_unstable_by(LARGEST, |a, b| b.cmp(a));
+            largest.truncate(LARGEST);
         }
     }
 }
 
-/// `base`, then each `(id, bytes)` of `pairs` at its id, as a dense vector
-/// of `len`. Ids at or past `len` are left out.
-fn scatter(base: Vec<u64>, pairs: impl Iterator<Item = (u32, u64)>, len: usize) -> Vec<u64> {
-    let mut all = base;
-    all.resize(len, 0);
-    for (id, bytes) in pairs {
-        if let Some(p) = all.get_mut(id as usize) {
-            *p = bytes;
-        }
+/// Each `(id, bytes)` of `pairs` at its id, among `len`. Ids at or past
+/// `len` are left out.
+fn scatter(pairs: impl Iterator<Item = (u32, u64)>, len: usize) -> Chunks<u64> {
+    let mut all = Chunks::zeroed(len);
+    for (id, bytes) in pairs.filter(|&(id, _)| (id as usize) < len) {
+        *all.at(id as usize) = bytes;
     }
     all
 }
@@ -564,14 +706,12 @@ pub(crate) fn join(path: &mut Vec<u8>, name: &[u8]) {
 
 /// The write side of a [`Tree`], shared by all scan threads.
 pub(crate) struct Builder {
-    /// The records of the tree the walk appends to, none for a scan. New
-    /// records come after them, so their ids count from its length.
-    base: Arc<Vec<Record>>,
+    /// How many records the tree the walk appends to has, 0 for a scan. New
+    /// records come after them, so their ids count from it.
+    base: usize,
     records: Arc<boxcar::Vec<Record>>,
     /// `(id, bytes)` of [`Raw::own_private`], with reclaimable sizes.
     private: Option<Arc<boxcar::Vec<(u32, u64)>>>,
-    /// Those of the records of `base`.
-    base_private: Vec<u64>,
     names: Names,
     /// The id of each name interned, found by the name's hash and the name
     /// in `names`, so no name is stored twice. Only interning takes the
@@ -583,11 +723,9 @@ pub(crate) struct Builder {
     numbering: u32,
 }
 
-/// Read access to a tree while [`crate::scan_live`] builds it, or an update
-/// appends to it.
+/// Read access to a tree while [`crate::scan_live`] builds it.
 #[derive(Clone)]
 pub struct Progress {
-    base: Arc<Vec<Record>>,
     records: Arc<boxcar::Vec<Record>>,
     private: Option<Arc<boxcar::Vec<(u32, u64)>>>,
     names: Names,
@@ -600,29 +738,27 @@ impl Progress {
     /// before the root is listed. Directories not yet listed are not in it
     /// yet, so every size is a lower bound.
     pub fn snapshot(&self) -> Option<Tree> {
-        let mut records = Vec::with_capacity(self.base.len() + self.records.count());
-        records.extend_from_slice(&self.base);
         // up to the first slot another thread is still writing. A parent
         // is pushed before its children, so every parent is in the prefix.
         let prefix = self.records.iter().enumerate();
-        records.extend(
-            prefix
-                .take_while(|&(k, (i, _))| k == i)
-                .map(|(_, (_, r))| *r),
-        );
+        let records: Chunks<Record> = prefix
+            .take_while(|&(k, (i, _))| k == i)
+            .map(|(_, (_, r))| *r)
+            .collect();
         // a file's dir may be past the prefix
         let largest = (self.largest.heap.lock().unwrap().iter())
             .filter(|f| (f.0.dir as usize) < records.len())
             .map(|Reverse(f)| f.clone())
             .collect();
         // only of the records in the prefix
-        let private = self.private.as_ref().map_or_else(Vec::new, |p| {
-            scatter(Vec::new(), p.iter().map(|(_, &pair)| pair), records.len())
+        let private = self.private.as_ref().map_or_else(Chunks::default, |p| {
+            scatter(p.iter().map(|(_, &pair)| pair), records.len())
         });
         (!records.is_empty()).then(|| Tree {
             records,
+            removed: 0,
             names: Arc::clone(&self.names),
-            largest,
+            largest: Arc::new(largest),
             links: Links::new(),
             private,
             since: 0,
@@ -688,10 +824,9 @@ impl Builder {
         let names = boxcar::Vec::new();
         names.push(root.into());
         Self {
-            base: Arc::default(),
+            base: 0,
             records: Arc::default(),
             private: reclaimable.then(Arc::default),
-            base_private: Vec::new(),
             names: Arc::new(names),
             ids: Mutex::default(),
             hasher: RandomState::new(),
@@ -701,17 +836,16 @@ impl Builder {
         }
     }
 
-    /// Appends to `tree`: takes its records and largest files until
-    /// [`Builder::finish`], and adds to its names. Names are not looked up
-    /// among its own, which would need a map of every name.
+    /// Appends to `tree` by [`Builder::finish_into`], and adds to its names
+    /// at once. Names are not looked up among its own, which would need a
+    /// map of every name.
     pub fn append(tree: &mut Tree) -> Self {
         let largest = Largest::default();
-        largest.keep(std::mem::take(&mut tree.largest));
+        largest.keep(tree.largest.iter().cloned());
         Self {
-            base: Arc::new(std::mem::take(&mut tree.records)),
+            base: tree.records.len(),
             records: Arc::default(),
             private: (!tree.private.is_empty()).then(Arc::default),
-            base_private: std::mem::take(&mut tree.private),
             names: Arc::clone(&tree.names),
             ids: Mutex::default(),
             hasher: RandomState::new(),
@@ -723,7 +857,7 @@ impl Builder {
     /// Appends `record`, of `private` reclaimable bytes, and returns its
     /// id.
     pub fn push(&self, record: Record, private: u64) -> u32 {
-        let id = self.base.len() + self.records.push(record);
+        let id = self.base + self.records.push(record);
         let id = u32::try_from(id).expect("over 2^32 directories");
         if let Some(p) = &self.private {
             p.push((id, private));
@@ -752,7 +886,6 @@ impl Builder {
 
     pub fn progress(&self) -> Progress {
         Progress {
-            base: Arc::clone(&self.base),
             records: Arc::clone(&self.records),
             private: self.private.clone(),
             names: Arc::clone(&self.names),
@@ -765,30 +898,46 @@ impl Builder {
         // first, so its memory is free for the copy
         drop(self.ids);
         // copies, as a `Progress` may still share them
-        let mut records = Arc::unwrap_or_clone(self.base);
-        records.reserve_exact(self.records.count());
-        records.extend(self.records.iter().map(|(_, r)| *r));
-        let private = self.private.as_ref().map_or_else(Vec::new, |p| {
-            scatter(
-                self.base_private,
-                p.iter().map(|(_, &pair)| pair),
-                records.len(),
-            )
+        let records: Chunks<Record> = self.records.iter().map(|(_, r)| *r).collect();
+        let private = self.private.as_ref().map_or_else(Chunks::default, |p| {
+            scatter(p.iter().map(|(_, &pair)| pair), records.len())
         });
         Tree {
             private,
             records,
+            removed: 0,
             names: self.names,
             // taken, as a `Progress` may still share the heap
-            largest: std::mem::take(&mut *self.largest.heap.lock().unwrap())
-                .into_iter()
-                .map(|Reverse(f)| f)
-                .collect(),
+            largest: Arc::new(
+                std::mem::take(&mut *self.largest.heap.lock().unwrap())
+                    .into_iter()
+                    .map(|Reverse(f)| f)
+                    .collect(),
+            ),
             links,
             since,
             stopped,
             cache: OnceLock::new(),
             numbering: self.numbering,
         }
+    }
+
+    /// Adds what an appending walk found to `tree`.
+    pub fn finish_into(self, tree: &mut Tree, links: Links, stopped: bool) {
+        let mut private = vec![0; self.records.count()];
+        for (_, &(id, bytes)) in self.private.iter().flat_map(|p| p.iter()) {
+            private[id as usize - self.base] = bytes;
+        }
+        for (i, r) in self.records.iter() {
+            tree.push(*r, private[i]);
+        }
+        tree.largest = Arc::new(
+            std::mem::take(&mut *self.largest.heap.lock().unwrap())
+                .into_iter()
+                .map(|Reverse(f)| f)
+                .collect(),
+        );
+        tree.links = links;
+        tree.stopped |= stopped;
     }
 }
