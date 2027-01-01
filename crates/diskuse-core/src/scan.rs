@@ -1037,9 +1037,11 @@ fn open_path(root: &OwnedFd, names: &[CString]) -> rustix::io::Result<OwnedFd> {
 #[allow(clippy::disallowed_methods)] // the test makes and changes a tree of files
 mod tests {
     use super::*;
+    use crate::tree::{LARGEST, cache::Derived, derive};
     use proptest::prelude::*;
     use proptest::test_runner::TestRunner;
-    use std::fs;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::mpsc;
 
@@ -1047,24 +1049,40 @@ mod tests {
     const CASES: u32 = 256;
 
     /// Every folder by its path below the root, with its total and own
-    /// bytes, sorted: what a tree says, whatever its ids.
-    fn folders(tree: &Tree) -> Vec<(Vec<u8>, u64, u64)> {
+    /// bytes and why it could not be read, sorted: what a tree says,
+    /// whatever its ids.
+    fn folders(tree: &Tree) -> Vec<(Vec<u8>, u64, u64, Option<String>)> {
         let mut out = Vec::new();
         let mut stack = vec![0];
         while let Some(k) = stack.pop() {
-            out.push((crate::tree::below(tree, k), tree.size_at(k), tree.own_at(k)));
+            let (size, own) = (tree.size_at(k), tree.own_at(k));
+            out.push((crate::tree::below(tree, k), size, own, tree.error_at(k)));
             stack.extend(tree.children_at(k));
         }
         out.sort();
         out
     }
 
+    /// The first folder whose kept sums or subfolders are not those
+    /// derived from the records.
+    fn wrong_sums(tree: &Tree) -> Option<u32> {
+        let (kept, right) = (tree.cache.get().unwrap(), derive(tree));
+        let of = |d: &Derived, i: u32| {
+            let at = i as usize;
+            let mut kids = d.children(i);
+            kids.sort_unstable();
+            (d.size[at], d.private.get(at), d.denied[at], kids)
+        };
+        (0..tree.count() as u32).find(|&i| of(kept, i) != of(&right, i))
+    }
+
     /// The dirs below `root`, each relative to it, sorted; the root is "".
+    /// None below one that cannot be read.
     fn dirs(root: &Path) -> Vec<PathBuf> {
         let mut out = vec![PathBuf::new()];
         let mut i = 0;
         while i < out.len() {
-            let mut kids: Vec<PathBuf> = (fs::read_dir(root.join(&out[i])).unwrap())
+            let mut kids: Vec<PathBuf> = (fs::read_dir(root.join(&out[i])).into_iter().flatten())
                 .map(|e| e.unwrap())
                 .filter(|e| e.file_type().unwrap().is_dir())
                 .map(|e| out[i].join(e.file_name()))
@@ -1074,6 +1092,16 @@ mod tests {
             i += 1;
         }
         out
+    }
+
+    /// Makes `dir` and every dir below it readable again.
+    fn allow(dir: &Path) {
+        fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
+        for e in fs::read_dir(dir).unwrap().map(|e| e.unwrap()) {
+            if e.file_type().unwrap().is_dir() {
+                allow(&e.path());
+            }
+        }
     }
 
     /// A change to make on disk, by numbers that pick among what is there.
@@ -1090,6 +1118,11 @@ mod tests {
         Rmdir { dir: u8 },
         /// Moves a dir into another, as `m{name}`.
         Move { dir: u8, to: u8, name: u8 },
+        /// Makes a dir readable, or not, but never the root.
+        Chmod { dir: u8, on: bool },
+        /// Removes a dir like `Rmdir`, and makes another of its name, with
+        /// a file in it.
+        Replace { dir: u8 },
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -1100,13 +1133,19 @@ mod tests {
             (n(), 0..3u8).prop_map(|(dir, name)| Op::Mkdir { dir, name }),
             n().prop_map(|dir| Op::Rmdir { dir }),
             (n(), n(), 0..2u8).prop_map(|(dir, to, name)| Op::Move { dir, to, name }),
+            (n(), any::<bool>()).prop_map(|(dir, on)| Op::Chmod { dir, on }),
+            n().prop_map(|dir| Op::Replace { dir }),
         ]
     }
 
     /// Makes `op` below `root`, and returns the dirs whose listing it
     /// changed, as the OS reports them: relative to the root.
     fn make(root: &Path, op: &Op) -> Vec<PathBuf> {
-        let dirs = dirs(root);
+        let mut dirs = dirs(root);
+        // nothing is made in, or moved out of, a dir that cannot be read
+        if !matches!(op, Op::Chmod { .. } | Op::Rmdir { .. } | Op::Replace { .. }) {
+            dirs.retain(|d| fs::read_dir(root.join(d)).is_ok());
+        }
         let pick = |i: u8| dirs[usize::from(i) % dirs.len()].clone();
         match *op {
             Op::Write { dir, name, blocks } => {
@@ -1144,13 +1183,12 @@ mod tests {
                 let Some(parent) = dir.parent() else {
                     return Vec::new();
                 };
+                allow(&root.join(&dir));
                 // every dir emptied on the way, then the one it was in. An
                 // empty dir has nothing to empty: only its parent changes
                 let holds = |d: &PathBuf| fs::read_dir(root.join(d)).unwrap().next().is_some();
-                let mut touched: Vec<PathBuf> = (dirs.iter())
-                    .filter(|d| d.starts_with(&dir) && holds(d))
-                    .cloned()
-                    .collect();
+                let mut touched = self::dirs(root);
+                touched.retain(|d| d.starts_with(&dir) && holds(d));
                 fs::remove_dir_all(root.join(&dir)).unwrap();
                 touched.push(parent.into());
                 touched
@@ -1167,6 +1205,26 @@ mod tests {
                 }
                 fs::rename(root.join(&dir), root.join(&new)).unwrap();
                 vec![parent.into(), to]
+            }
+            Op::Chmod { dir, on } => {
+                let dir = pick(dir);
+                // root reads any dir
+                if dir.parent().is_none() || rustix::process::geteuid().is_root() {
+                    return Vec::new();
+                }
+                let mode = if on { 0o755 } else { 0o000 };
+                fs::set_permissions(root.join(&dir), Permissions::from_mode(mode)).unwrap();
+                vec![dir]
+            }
+            Op::Replace { dir } => {
+                let mut touched = make(root, &Op::Rmdir { dir });
+                if !touched.is_empty() {
+                    let dir = pick(dir);
+                    fs::create_dir(root.join(&dir)).unwrap();
+                    fs::write(root.join(&dir).join("f0"), vec![7; 4096]).unwrap();
+                    touched.push(dir);
+                }
+                touched
             }
         }
     }
@@ -1191,6 +1249,32 @@ mod tests {
         };
         tree.apply(&changes, &opts, &pool).unwrap();
         assert_eq!(folders(&tree), folders(&scan(root, &opts).unwrap()));
+    }
+
+    /// A folder listed again counts the multiply-linked file it counted
+    /// before, each time.
+    #[test]
+    fn a_hard_link_counts_once_after_its_folder_is_listed_again() {
+        let opts = ScanOptions::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for d in ["a", "b"] {
+            fs::create_dir(root.join(d)).unwrap();
+        }
+        fs::write(root.join("a/f"), vec![7; 8192]).unwrap();
+        fs::hard_link(root.join("a/f"), root.join("b/f")).unwrap();
+        let pool = Pool::new(&opts).unwrap();
+        let mut tree = scan(root, &opts).unwrap();
+        let size = tree.size_at(0);
+        let changes = Changes {
+            changed: vec![b"a/f".as_slice().into(), b"b/f".as_slice().into()],
+            ..Changes::default()
+        };
+        let sizes = [(); 2].map(|()| {
+            tree.apply(&changes, &opts, &pool).unwrap();
+            tree.size_at(0)
+        });
+        assert_eq!(sizes, [size; 2]);
     }
 
     /// The OS says to scan everything below a folder again: one in the tree,
@@ -1274,12 +1358,14 @@ mod tests {
     }
 
     /// After any changes on disk, a tree brought up to date with the dirs
-    /// they touched says what a fresh scan says, and its deltas add up to
-    /// the change of the total.
+    /// they touched says what a fresh scan says, also of the largest files,
+    /// what it keeps is what its records add up to, and its deltas add up
+    /// to the change of the total.
     #[test]
     fn apply_equals_a_fresh_scan() {
         let opts = ScanOptions {
             threads: NonZeroUsize::new(2),
+            reclaimable: true,
             ..ScanOptions::default()
         };
         let pool = Pool::new(&opts).unwrap();
@@ -1307,10 +1393,18 @@ mod tests {
                     ..Changes::default()
                 };
                 let applied = tree.apply(&changes, &opts, &pool).unwrap();
-                prop_assert_eq!(folders(&tree), folders(&scan(root, &opts).unwrap()));
+                let fresh = scan(root, &opts).unwrap();
+                prop_assert_eq!(folders(&tree), folders(&fresh));
+                prop_assert_eq!(wrong_sums(&tree), None);
+                let gone = (0..tree.count() as u32).filter(|&i| tree.gone(i));
+                prop_assert_eq!(tree.removed, gone.count());
+                let largest = |t: &Tree| t.largest_paths(LARGEST);
+                prop_assert_eq!(largest(&tree), largest(&fresh));
                 let deltas: i64 = applied.deltas.iter().flatten().map(|&(_, d)| d).sum();
                 prop_assert_eq!(deltas, tree.size_at(0) as i64 - before);
             }
+            // so the temp dir can be removed
+            allow(root);
             Ok(())
         });
         result.unwrap();
