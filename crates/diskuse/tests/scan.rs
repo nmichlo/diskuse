@@ -167,6 +167,27 @@ fn json_escapes_names() {
     );
 }
 
+/// A name cannot fake a row, as a dir's or as a file's.
+#[test]
+fn scan_prints_each_name_on_one_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("a\n9 TiB  b");
+    fs::create_dir(&sub).unwrap();
+    file(&sub.join("f\n"), 4096);
+    let root = dir.path().display();
+    let d = own_bytes(dir.path());
+    let (total, a) = (common::kib(4096 + 2 * d), common::kib(4096 + d));
+    let files = match d {
+        0 => String::new(),
+        _ => format!("{:>10}  [files]\n", common::kib(d)),
+    };
+    let expected = format!(
+        "{total:>10}  {root}\n{a:>10}  a\\x0a9 TiB  b/\n{files}\n\
+         largest files:\n   4.0 KiB  {root}/a\\x0a9 TiB  b/f\\x0a\n"
+    );
+    assert_eq!(scan(dir.path(), &["--top", "1"]), expected);
+}
+
 /// ```text
 /// root/
 ///   e/

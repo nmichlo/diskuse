@@ -4,6 +4,7 @@ use crate::read::{FolderId, ReadTree};
 use crate::tree::Record;
 use std::cmp::Ordering;
 use std::fmt::Write;
+use std::os::unix::ffi::OsStrExt;
 
 /// The root's total, then its direct children and its own files, largest
 /// first, ties by name bytes. `reclaimable` adds a second size column, the
@@ -22,7 +23,7 @@ pub fn report(tree: &impl ReadTree, reclaimable: bool, top: Option<usize>, units
     let mut out = format!(
         "{}  {}",
         sizes(tree.size(root), tree.reclaimable(root)),
-        String::from_utf8_lossy(tree.name(root))
+        printable(tree.name(root))
     );
     if denied > 0 {
         write!(out, "  (partial: {denied} denied)").unwrap();
@@ -36,7 +37,7 @@ pub fn report(tree: &impl ReadTree, reclaimable: bool, top: Option<usize>, units
     let mut rows: Vec<(u64, u64, &[u8], String)> = (tree.children(root))
         .map(|i| {
             let name = tree.name(i);
-            let label = format!("{}/{}", String::from_utf8_lossy(name), suffix(tree, i));
+            let label = format!("{}/{}", printable(name), suffix(tree, i));
             (tree.size(i), tree.reclaimable(i), name, label)
         })
         .collect();
@@ -52,7 +53,27 @@ pub fn report(tree: &impl ReadTree, reclaimable: bool, top: Option<usize>, units
     if let Some(n) = top {
         out.push_str("\nlargest files:\n");
         for (path, size) in tree.largest_files(n) {
-            writeln!(out, "{:>10}  {}", format_size(size), path.display()).unwrap();
+            let path = printable(path.as_os_str().as_bytes());
+            writeln!(out, "{:>10}  {path}", format_size(size)).unwrap();
+        }
+    }
+    out
+}
+
+/// `name` to show on one line: bytes that are not UTF-8 replaced, and
+/// control characters and those that reorder text escaped, as `\x1b` or
+/// `\u{202e}`, so no name can move the cursor or pass for another row.
+pub fn printable(name: &[u8]) -> String {
+    let mut out = String::new();
+    for c in String::from_utf8_lossy(name).chars() {
+        match c {
+            _ if c.is_ascii_control() => write!(out, "\\x{:02x}", c as u32).unwrap(),
+            _ if c.is_control()
+                || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                write!(out, "\\u{{{:x}}}", c as u32).unwrap();
+            }
+            _ => out.push(c),
         }
     }
     out
@@ -143,5 +164,19 @@ impl Units {
             _ if n >= base => 2,
             _ => 3,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printable_escapes_what_is_not_text() {
+        let name = "plain \u{e9}\x1b]0;title\x07\nrow\x7f\u{9b}2J\u{202e}cod.exe".as_bytes();
+        assert_eq!(
+            printable(&[name, b"\xff."].concat()),
+            "plain \u{e9}\\x1b]0;title\\x07\\x0arow\\x7f\\u{9b}2J\\u{202e}cod.exe\u{fffd}."
+        );
     }
 }
